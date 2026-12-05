@@ -143,3 +143,23 @@ fn heading_option_opens_the_requested_heading() {
             .contains("heading not found")
     );
 }
+
+#[test]
+fn osc8_hyperlinks_follow_color_settings() {
+    let md = "Visit [mdmore](https://github.com/bharathkrishnan/mdmore).\n";
+
+    let colored = stdin_run(&["--color", "always", "--no-pager"], md);
+    assert!(colored.status.success());
+    let ansi = String::from_utf8(colored.stdout).unwrap();
+    assert!(
+        ansi.contains("\x1b]8;;https://github.com/bharathkrishnan/mdmore\x1b\\"),
+        "{ansi:?}"
+    );
+    assert!(ansi.contains("\x1b]8;;\x1b\\"), "{ansi:?}");
+
+    for args in [&[][..], &["--plain"][..], &["--color", "never"][..]] {
+        let plain = stdin_run(args, md);
+        assert!(plain.status.success());
+        assert!(!plain.stdout.contains(&0x1b), "args={args:?}");
+    }
+}

@@ -164,6 +164,7 @@ fn line_size(line: &Line) -> usize {
             .iter()
             .map(|span| span.text.capacity())
             .sum::<usize>()
+        + line.links_bytes()
 }
 
 #[cfg(test)]

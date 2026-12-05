@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseEventKind,
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::style::{Attribute, Print, ResetColor, SetAttribute};
 use crossterm::terminal::{
@@ -35,19 +34,22 @@ fn push_row_prefix(out: &mut Vec<u8>, row_1based: usize) {
     out.extend_from_slice(b";1H\x1b[0m\x1b[2K");
 }
 
-struct Terminal {
-    mouse: bool,
-}
+struct Terminal;
 
 impl Terminal {
     fn enter(mouse: bool) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
-        let guard = Self { mouse };
+        let guard = Self;
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen, Hide, DisableLineWrap)?;
+        // Use alternate scroll mode instead of full mouse capture so the
+        // terminal keeps native text selection and Cmd/Ctrl-click URLs.
         if mouse {
-            execute!(out, EnableMouseCapture)?;
+            out.write_all(b"\x1b[?1007s\x1b[?1007h")?;
+        } else {
+            out.write_all(b"\x1b[?1007s\x1b[?1007l")?;
         }
+        out.flush()?;
         Ok(guard)
     }
 }
@@ -55,9 +57,7 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         let mut out = io::stdout();
-        if self.mouse {
-            let _ = execute!(out, DisableMouseCapture);
-        }
+        let _ = out.write_all(b"\x1b]8;;\x1b\\\x1b[?1007r");
         let _ = execute!(
             out,
             ResetColor,
@@ -781,9 +781,10 @@ pub fn run(source: &str, name: &str, settings: Settings) -> io::Result<()> {
     let old_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = terminal::disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b]8;;\x1b\\\x1b[?1007r");
         let _ = execute!(
-            io::stdout(),
-            DisableMouseCapture,
+            out,
             ResetColor,
             SetAttribute(Attribute::Reset),
             EnableLineWrap,
@@ -812,7 +813,7 @@ pub fn run(source: &str, name: &str, settings: Settings) -> io::Result<()> {
                 }
             }
             Event::Resize(columns, rows) => pager.resize(columns, rows),
-            Event::Mouse(mouse) if matches!(pager.mode, Mode::Reading) => match mouse.kind {
+            Event::Mouse(ev) if mouse && matches!(pager.mode, Mode::Reading) => match ev.kind {
                 MouseEventKind::ScrollDown => pager.move_down(3),
                 MouseEventKind::ScrollUp => {
                     pager.last_match = None;

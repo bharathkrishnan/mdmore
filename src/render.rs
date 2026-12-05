@@ -2,11 +2,11 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crossterm::style::Color;
 use pulldown_cmark::{
-    Alignment, CodeBlockKind, CowStr, Event, OffsetIter, Options, Parser, Tag, TagEnd,
+    Alignment, CodeBlockKind, CowStr, Event, LinkType, OffsetIter, Options, Parser, Tag, TagEnd,
 };
 use syntect::highlighting::{FontStyle, HighlightIterator, HighlightState, Highlighter, Theme};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
@@ -297,6 +297,45 @@ fn safe_link<'a>(text: CowStr<'a>) -> CowStr<'a> {
 }
 
 #[inline]
+fn strip_ascii_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Validate a link destination for safe OSC 8 emission.
+/// Only permits `http://`, `https://`, and `mailto:` targets with no control,
+/// whitespace, or bidi characters.
+fn clickable_href(raw: &str, email: bool) -> Option<Arc<str>> {
+    const MAX_URL_BYTES: usize = 2048;
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b > 0x20 && b != 0x7f)
+        || (has_unsafe_byte_hint(raw) && raw.chars().any(unsafe_char))
+    {
+        return None;
+    }
+    if email && strip_ascii_prefix_ignore_case(raw, "mailto:").is_none() {
+        if raw.len() + "mailto:".len() > MAX_URL_BYTES {
+            return None;
+        }
+        return Some(Arc::from(format!("mailto:{raw}")));
+    }
+    if raw.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let rest = strip_ascii_prefix_ignore_case(raw, "https://")
+        .or_else(|| strip_ascii_prefix_ignore_case(raw, "http://"))
+        .or_else(|| strip_ascii_prefix_ignore_case(raw, "mailto:"))?;
+    if rest.is_empty() {
+        return None;
+    }
+    Some(Arc::from(raw))
+}
+
+#[inline]
 fn fnv1a(bytes: &[u8]) -> usize {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &byte in bytes {
@@ -365,6 +404,7 @@ struct Run<'a> {
     text: CowStr<'a>,
     cursor: usize,
     style: Style,
+    link_id: u32,
     literal: bool,
     source: usize,
     exact_offset: bool,
@@ -380,16 +420,35 @@ impl<'a> Run<'a> {
         source: usize,
         exact_offset: bool,
     ) -> Self {
+        Self::new_linked(text, style, 0, literal, source, exact_offset)
+    }
+
+    #[inline]
+    fn new_linked(
+        text: CowStr<'a>,
+        style: Style,
+        link_id: u32,
+        literal: bool,
+        source: usize,
+        exact_offset: bool,
+    ) -> Self {
         Self {
             text,
             cursor: 0,
             style,
+            link_id,
             literal,
             source,
             exact_offset,
             word_start: true,
         }
     }
+}
+
+struct LinkEntry<'a> {
+    display: CowStr<'a>,
+    link_id: u32,
+    is_image: bool,
 }
 
 struct CodeInput<'a> {
@@ -451,7 +510,8 @@ pub struct Renderer<'a> {
     code: Option<CodeState>,
     code_input: Option<CodeInput<'a>>,
     highlight_cache: Vec<Option<Box<HighlightCacheEntry>>>,
-    links: Vec<CowStr<'a>>,
+    links: Vec<LinkEntry<'a>>,
+    link_pool: Vec<Arc<str>>,
     table_cell: usize,
     table: Option<Table>,
     position: usize,
@@ -481,6 +541,7 @@ impl<'a> Renderer<'a> {
             code_input: None,
             highlight_cache: Vec::new(),
             links: Vec::new(),
+            link_pool: Vec::new(),
             table_cell: 0,
             table: None,
             position: 0,
@@ -509,9 +570,45 @@ impl<'a> Renderer<'a> {
     }
 
     #[inline]
+    fn active_link_id(&self) -> u32 {
+        if self.links.is_empty() {
+            return 0;
+        }
+        self.links
+            .iter()
+            .rev()
+            .find(|entry| !entry.is_image)
+            .or_else(|| self.links.last())
+            .map_or(0, |entry| entry.link_id)
+    }
+
+    fn intern_href(&mut self, href: Option<Arc<str>>) -> u32 {
+        let Some(url) = href else {
+            return 0;
+        };
+        self.link_pool.push(url);
+        self.link_pool.len() as u32
+    }
+
+    #[inline]
+    fn run_linked(
+        &mut self,
+        text: CowStr<'a>,
+        style: Style,
+        link_id: u32,
+        literal: bool,
+        source: usize,
+        exact: bool,
+    ) {
+        self.runs.push_back(Run::new_linked(
+            text, style, link_id, literal, source, exact,
+        ));
+    }
+
+    #[inline]
     fn run(&mut self, text: CowStr<'a>, style: Style, literal: bool, source: usize, exact: bool) {
-        self.runs
-            .push_back(Run::new(text, style, literal, source, exact));
+        let link_id = self.active_link_id();
+        self.run_linked(text, style, link_id, literal, source, exact);
     }
 
     #[inline]
@@ -611,10 +708,7 @@ impl<'a> Renderer<'a> {
     fn gap(&mut self) {
         self.flush(false);
         if !self.blank {
-            self.ready.push_back(Line {
-                source: self.position,
-                ..Line::default()
-            });
+            self.ready.push_back(Line::with_capacity(0, self.position));
             self.blank = true;
         }
     }
@@ -652,7 +746,16 @@ impl<'a> Renderer<'a> {
                     if self.line.width == self.prefix_width {
                         self.line.source = source;
                     }
-                    self.line.push_sized(&rest[..length], run.style, length);
+                    if run.link_id == 0 {
+                        self.line.push_sized(&rest[..length], run.style, length);
+                    } else {
+                        self.line.push_sized_linked(
+                            &rest[..length],
+                            run.style,
+                            length,
+                            &self.link_pool[(run.link_id - 1) as usize],
+                        );
+                    }
                     run.cursor += length;
                     run.word_start = bytes[length - 1] == b' ';
                     self.position = source + if run.exact_offset { length - 1 } else { 0 };
@@ -775,7 +878,16 @@ impl<'a> Renderer<'a> {
                         if self.line.width == self.prefix_width {
                             self.line.source = source;
                         }
-                        self.line.push_sized(&rest[..pos], run.style, pos);
+                        if run.link_id == 0 {
+                            self.line.push_sized(&rest[..pos], run.style, pos);
+                        } else {
+                            self.line.push_sized_linked(
+                                &rest[..pos],
+                                run.style,
+                                pos,
+                                &self.link_pool[(run.link_id - 1) as usize],
+                            );
+                        }
                         run.cursor += pos;
                         run.word_start = word_start;
                         self.position = source + if run.exact_offset { pos - 1 } else { 0 };
@@ -832,6 +944,7 @@ impl<'a> Renderer<'a> {
             run.word_start = true;
             let literal = run.literal;
             let style = run.style;
+            let link_id = run.link_id;
             if run.cursor == run.text.len() {
                 self.runs.pop_front();
             }
@@ -841,7 +954,16 @@ impl<'a> Renderer<'a> {
                     code.header = false;
                 }
             } else if self.line.width > self.prefix_width {
-                self.line.push_sized(" ", style, 1);
+                if link_id == 0 {
+                    self.line.push_sized(" ", style, 1);
+                } else {
+                    self.line.push_sized_linked(
+                        " ",
+                        style,
+                        1,
+                        &self.link_pool[(link_id - 1) as usize],
+                    );
+                }
             }
             return;
         }
@@ -981,8 +1103,17 @@ impl<'a> Renderer<'a> {
             }
 
             if commit_len > 0 {
-                self.line
-                    .push_sized(&rest[..commit_len], run.style, commit_cells);
+                if run.link_id == 0 {
+                    self.line
+                        .push_sized(&rest[..commit_len], run.style, commit_cells);
+                } else {
+                    self.line.push_sized_linked(
+                        &rest[..commit_len],
+                        run.style,
+                        commit_cells,
+                        &self.link_pool[(run.link_id - 1) as usize],
+                    );
+                }
                 run.cursor += commit_len;
                 run.word_start = commit_word_start;
                 self.position = source + if run.exact_offset { commit_last } else { 0 };
@@ -1080,7 +1211,16 @@ impl<'a> Renderer<'a> {
                     if self.line.width == self.prefix_width {
                         self.line.source = source + if run.exact_offset { first_anchor } else { 0 };
                     }
-                    self.line.push_sized(&rest[..fit_len], run.style, fit_cells);
+                    if run.link_id == 0 {
+                        self.line.push_sized(&rest[..fit_len], run.style, fit_cells);
+                    } else {
+                        self.line.push_sized_linked(
+                            &rest[..fit_len],
+                            run.style,
+                            fit_cells,
+                            &self.link_pool[(run.link_id - 1) as usize],
+                        );
+                    }
                     run.cursor += fit_len;
                     run.word_start = false;
                     self.position = source + if run.exact_offset { fit_last } else { 0 };
@@ -1149,9 +1289,27 @@ impl<'a> Renderer<'a> {
         if !(!literal && text == " " && self.line.width == self.prefix_width) {
             // Replace text that cannot fit in the available columns.
             if size > width - self.prefix_width {
-                self.line.push_sized("\u{fffd}", style, 1);
+                if run.link_id == 0 {
+                    self.line.push_sized("\u{fffd}", style, 1);
+                } else {
+                    self.line.push_sized_linked(
+                        "\u{fffd}",
+                        style,
+                        1,
+                        &self.link_pool[(run.link_id - 1) as usize],
+                    );
+                }
             } else if !text.is_empty() {
-                self.line.push_sized(&text, style, size);
+                if run.link_id == 0 {
+                    self.line.push_sized(&text, style, size);
+                } else {
+                    self.line.push_sized_linked(
+                        &text,
+                        style,
+                        size,
+                        &self.link_pool[(run.link_id - 1) as usize],
+                    );
+                }
             }
         }
         if exhausted {
@@ -1359,10 +1517,7 @@ impl<'a> Renderer<'a> {
                     push_spaces(&mut line, before, Style::default());
                 }
                 if let Some(cell) = cell {
-                    for span in cell.spans {
-                        line.push_owned(span.text, span.style, 0);
-                    }
-                    line.width += cell_width;
+                    line.append(cell);
                 }
                 if padding > before {
                     push_spaces(&mut line, padding - before, Style::default());
@@ -1371,10 +1526,7 @@ impl<'a> Renderer<'a> {
             self.ready.push_back(line);
         }
         if header {
-            let mut line = Line {
-                source: table.source,
-                ..Line::default()
-            };
+            let mut line = Line::with_capacity(table.widths.len() * 2, table.source);
             for (column, &width) in table.widths.iter().enumerate() {
                 if column > 0 {
                     line.push_sized("─┼─", MUTED, 3);
@@ -1433,15 +1585,40 @@ impl<'a> Renderer<'a> {
                 Tag::Emphasis => self.push_style(|style| style.italic = true),
                 Tag::Strong => self.push_style(|style| style.bold = true),
                 Tag::Strikethrough => self.push_style(|style| style.strike = true),
-                Tag::Link { dest_url, .. } => {
-                    self.links.push(safe_link(dest_url));
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                } => {
+                    let link_id =
+                        self.intern_href(clickable_href(&dest_url, link_type == LinkType::Email));
+                    let display = if link_id != 0 {
+                        dest_url
+                    } else {
+                        safe_link(dest_url)
+                    };
+                    self.links.push(LinkEntry {
+                        display,
+                        link_id,
+                        is_image: false,
+                    });
                     self.push_style(|style| {
                         style.foreground = Some(Color::Blue);
                         style.underline = true;
                     });
                 }
                 Tag::Image { dest_url, .. } => {
-                    self.links.push(safe_link(dest_url));
+                    let link_id = self.intern_href(clickable_href(&dest_url, false));
+                    let display = if link_id != 0 {
+                        dest_url
+                    } else {
+                        safe_link(dest_url)
+                    };
+                    self.links.push(LinkEntry {
+                        display,
+                        link_id,
+                        is_image: true,
+                    });
                     self.push_style(|style| style.dim = true);
                     self.generated(CowStr::Borrowed("[image: "), self.style());
                 }
@@ -1572,8 +1749,59 @@ impl<'a> Renderer<'a> {
                         self.generated(CowStr::Borrowed("]"), self.style());
                     }
                     self.pop_style();
-                    if let Some(url) = self.links.pop().filter(|url| !url.is_empty()) {
-                        self.generated(format!(" ({url})"), MUTED);
+                    if let Some(entry) = self.links.pop() {
+                        if !entry.display.is_empty() {
+                            let width = self
+                                .table
+                                .as_ref()
+                                .filter(|table| table.active)
+                                .map_or(self.width, |table| table.widths[table.cell]);
+                            let disp = entry.display.as_ref();
+                            let disp_len = disp.len();
+                            let paren_len = disp_len + 2;
+                            if self.runs.is_empty()
+                                && printable_prefix(disp.as_bytes(), b'!') == disp_len
+                            {
+                                self.prefix();
+                                let need_space = self.line.width > self.prefix_width;
+                                let total_len = paren_len + usize::from(need_space);
+                                if self.line.width + total_len <= width {
+                                    let mut text = String::with_capacity(total_len);
+                                    if need_space {
+                                        text.push(' ');
+                                    }
+                                    text.push('(');
+                                    text.push_str(disp);
+                                    text.push(')');
+                                    if entry.link_id != 0 {
+                                        let url = Arc::clone(
+                                            &self.link_pool[(entry.link_id - 1) as usize],
+                                        );
+                                        self.line.push_owned_linked(
+                                            text,
+                                            MUTED,
+                                            total_len,
+                                            Some(url),
+                                        );
+                                    } else {
+                                        self.line.push_owned(text, MUTED, total_len);
+                                    }
+                                    return;
+                                }
+                            }
+                            let mut text = String::with_capacity(paren_len + 1);
+                            text.push_str(" (");
+                            text.push_str(disp);
+                            text.push(')');
+                            self.run_linked(
+                                text.into(),
+                                MUTED,
+                                entry.link_id,
+                                false,
+                                self.position,
+                                false,
+                            );
+                        }
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -1636,7 +1864,18 @@ impl<'a> Renderer<'a> {
                         .filter(|table| table.active)
                         .map_or(self.width, |table| table.widths[table.cell]);
                     if self.line.width < width {
-                        self.line.push_sized(" ", self.style(), 1);
+                        let style = self.style();
+                        let link_id = self.active_link_id();
+                        if link_id == 0 {
+                            self.line.push_sized(" ", style, 1);
+                        } else {
+                            self.line.push_sized_linked(
+                                " ",
+                                style,
+                                1,
+                                &self.link_pool[(link_id - 1) as usize],
+                            );
+                        }
                     } else {
                         self.flush(false);
                     }
@@ -1682,6 +1921,9 @@ impl Iterator for Renderer<'_> {
             if !self.runs.is_empty() {
                 self.advance();
                 continue;
+            }
+            if !self.link_pool.is_empty() && self.links.is_empty() {
+                self.link_pool.clear();
             }
             if self.code_input.is_some() {
                 self.code_line();

@@ -248,6 +248,34 @@ def main():
         finally:
             session.close()
 
+        Path(directory, "links.md").write_text(
+            "Check [mdmore](https://github.com/bharathkrishnan/mdmore) for details.\n"
+        )
+        session = Session(binary, directory, ["links.md"])
+        try:
+            output = session.wait_for(b"END")
+            for seq in (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1003h", b"\x1b[?1006h"):
+                assert seq not in output, f"mouse capture {seq!r} blocks native selection"
+            assert b"\x1b[?1007s\x1b[?1007h" in output, "missing alternate scroll mode"
+            assert b"\x1b]8;;https://github.com/bharathkrishnan/mdmore\x1b\\" in output
+            assert b"\x1b]8;;\x1b\\" in output
+            session.finish()
+            assert b"\x1b[?1007r" in session.output
+            print("PASS: native mouse selection, alternate scroll mode, and OSC 8 hyperlinks")
+        finally:
+            session.close()
+
+        session = Session(binary, directory, ["--no-mouse", "links.md"], extra_env={"NO_COLOR": "1"})
+        try:
+            output = session.wait_for(b"END")
+            assert b"\x1b[?1007s\x1b[?1007l" in output
+            assert b"\x1b]8;" not in output
+            session.finish()
+            assert b"\x1b[?1007r" in session.output
+            print("PASS: --no-mouse disables alternate scroll and NO_COLOR omits OSC 8")
+        finally:
+            session.close()
+
 
 if __name__ == "__main__":
     main()

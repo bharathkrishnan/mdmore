@@ -44,9 +44,11 @@ cat notes.md | mdmore
 ```
 
 mdmore supports headings, nested lists, task lists, blockquotes, tables,
-strikethrough, footnotes, and reference links. Code blocks have syntax
-highlighting. Text wraps to the terminal width, including Unicode characters.
-Resizing reflows the text around your position in the source.
+strikethrough, footnotes, and reference links, with clickable OSC 8 terminal
+hyperlinks and native mouse text selection alongside wheel scrolling. Code
+blocks have syntax highlighting. Text wraps to the terminal width, including
+Unicode characters. Resizing reflows the text around your position in the
+source.
 
 ### Keys
 

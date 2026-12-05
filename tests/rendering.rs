@@ -625,3 +625,198 @@ fn decomposed_kana_and_hangul_jamo_wrap_with_exact_widths() {
         }
     }
 }
+
+fn parse_osc8_cells(ansi: &str) -> (Vec<(char, Option<String>)>, Option<String>) {
+    let mut current: Option<String> = None;
+    let mut cells = Vec::new();
+    let mut rest = ansi;
+    while !rest.is_empty() {
+        if let Some(osc) = rest.strip_prefix("\x1b]8;;") {
+            let end = osc.find("\x1b\\").expect("OSC 8 ST terminator");
+            let url = &osc[..end];
+            current = if url.is_empty() {
+                None
+            } else {
+                Some(url.to_owned())
+            };
+            rest = &osc[end + 2..];
+        } else if let Some(sgr) = rest.strip_prefix("\x1b[") {
+            let end = sgr.find('m').expect("SGR terminator");
+            rest = &sgr[end + 1..];
+        } else {
+            assert!(!rest.starts_with('\x1b'), "unexpected escape in {rest:?}");
+            let ch = rest.chars().next().unwrap();
+            cells.push((ch, current.clone()));
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    (cells, current)
+}
+
+fn write_ansi(line: &Line, query: &str) -> String {
+    let mut buf = Vec::new();
+    line.write(&mut buf, true, query).unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+#[test]
+fn links_emit_self_contained_osc8_hyperlinks_across_wraps_tables_and_search() {
+    crossterm::style::force_color_output(true);
+
+    // Inline, styled, code, autolink, email, and reference links.
+    let source = concat!(
+        "See [**bold** `code` label](https://example.com/a) and ",
+        "[ref][r] and <http://example.org/b> and <user@example.com>.\n\n",
+        "[r]: https://example.com/ref\n"
+    );
+    let lines = render(source, 200);
+    let ansi = write_ansi(&lines[0], "");
+    let (cells, trailing) = parse_osc8_cells(&ansi);
+    assert_eq!(trailing, None, "OSC 8 must close at row end");
+    let visible: String = cells.iter().map(|(c, _)| *c).collect();
+    assert_eq!(visible, lines[0].plain());
+
+    let link_for = |needle: &str| -> Option<String> {
+        let start = visible.find(needle).unwrap();
+        let char_idx = visible[..start].chars().count();
+        let count = needle.chars().count();
+        let first = cells[char_idx].1.clone();
+        for &(ch, ref link) in &cells[char_idx..char_idx + count] {
+            assert_eq!(
+                link, &first,
+                "inconsistent link inside {needle:?} at {ch:?}"
+            );
+        }
+        first
+    };
+    assert_eq!(
+        link_for("bold code label"),
+        Some("https://example.com/a".into())
+    );
+    assert_eq!(
+        link_for("(https://example.com/a)"),
+        Some("https://example.com/a".into())
+    );
+    assert_eq!(link_for("ref"), Some("https://example.com/ref".into()));
+    assert_eq!(
+        link_for("(https://example.com/ref)"),
+        Some("https://example.com/ref".into())
+    );
+    assert_eq!(
+        link_for("http://example.org/b"),
+        Some("http://example.org/b".into())
+    );
+    assert_eq!(
+        link_for("user@example.com"),
+        Some("mailto:user@example.com".into())
+    );
+    assert_eq!(link_for("See "), None);
+    assert_eq!(link_for(" and "), None);
+    // Styled spans and the inline target suffix share one unbroken OSC 8 open sequence.
+    assert_eq!(
+        ansi.matches("\x1b]8;;https://example.com/a\x1b\\").count(),
+        1,
+        "{ansi:?}"
+    );
+
+    // Plain mode emits zero escapes even on lines with links.
+    let mut plain = Vec::new();
+    lines[0].write(&mut plain, false, "label").unwrap();
+    assert!(!plain.contains(&0x1b));
+
+    // Wrapped links stay clickable and self-contained on every row.
+    let wrapped: Vec<_> = render(
+        "[a very long clickable link label](https://example.com/very/long/path/target)",
+        24,
+    )
+    .into_iter()
+    .filter(|row| !row.spans.is_empty())
+    .collect();
+    assert!(wrapped.len() >= 3);
+    for row in &wrapped {
+        let ansi = write_ansi(row, "");
+        let (cells, trailing) = parse_osc8_cells(&ansi);
+        assert_eq!(trailing, None, "row left OSC 8 open: {ansi:?}");
+        let linked = cells
+            .iter()
+            .filter(|(_, l)| l.as_deref() == Some("https://example.com/very/long/path/target"))
+            .count();
+        assert!(linked > 0, "expected link on wrapped row {:?}", row.plain());
+    }
+
+    // Search highlighting inside a link keeps OSC 8 intact and closes cleanly.
+    let search_ansi = write_ansi(&lines[0], "label");
+    assert!(search_ansi.contains("48;5;3"), "{search_ansi:?}");
+    let (search_cells, search_trailing) = parse_osc8_cells(&search_ansi);
+    assert_eq!(search_trailing, None);
+    let start = visible.find("label").unwrap();
+    let char_idx = visible[..start].chars().count();
+    assert_eq!(
+        search_cells[char_idx].1.as_deref(),
+        Some("https://example.com/a")
+    );
+
+    // Adjacent links never coalesce into one hyperlink.
+    let adj = render("[one](https://one.example)[two](https://two.example)", 80);
+    let adj_ansi = write_ansi(&adj[0], "");
+    let (adj_cells, adj_trailing) = parse_osc8_cells(&adj_ansi);
+    assert_eq!(adj_trailing, None);
+    let adj_visible: String = adj_cells.iter().map(|(c, _)| *c).collect();
+    let one_idx = adj_visible.find("one").unwrap();
+    let two_idx = adj_visible.find("two").unwrap();
+    assert_eq!(adj_cells[one_idx].1.as_deref(), Some("https://one.example"));
+    assert_eq!(adj_cells[two_idx].1.as_deref(), Some("https://two.example"));
+
+    // Table cells keep links without bleeding into separators.
+    let table = render(
+        "| Site | Note |\n|---|---|\n| [Docs](https://docs.example) | ok |\n",
+        40,
+    );
+    let data_row = table
+        .iter()
+        .find(|line| line.plain().contains("Docs"))
+        .unwrap();
+    let table_ansi = write_ansi(data_row, "");
+    let (table_cells, table_trailing) = parse_osc8_cells(&table_ansi);
+    assert_eq!(table_trailing, None);
+    let sep = table_cells.iter().find(|(c, _)| *c == '│').unwrap();
+    assert_eq!(sep.1, None, "hyperlink bled into table separator");
+    assert!(
+        table_cells
+            .iter()
+            .any(|(c, l)| *c == 'D' && l.as_deref() == Some("https://docs.example"))
+    );
+
+    // Linked image badges point the badge text to the enclosing link target.
+    let badge = render(
+        "[![CI](https://img.example/badge.svg)](https://ci.example/runs)",
+        120,
+    );
+    let badge_ansi = write_ansi(&badge[0], "");
+    let (badge_cells, badge_trailing) = parse_osc8_cells(&badge_ansi);
+    assert_eq!(badge_trailing, None);
+    let badge_visible: String = badge_cells.iter().map(|(c, _)| *c).collect();
+    let ci_pos = badge_visible.find("CI").unwrap();
+    assert_eq!(
+        badge_cells[ci_pos].1.as_deref(),
+        Some("https://ci.example/runs")
+    );
+}
+
+#[test]
+fn unsafe_and_relative_links_never_emit_osc8() {
+    crossterm::style::force_color_output(true);
+    let source = concat!(
+        "[rel](docs/performance.md) ",
+        "[frag](#section) ",
+        "[js](javascript:alert(1)) ",
+        "[file](file:///etc/passwd) ",
+        "[data](data:text/plain,hi) ",
+        "[esc](<https://evil.example/\x1b]52;c;bad\x07>) ",
+        "[c1](<https://evil.example/a\u{009c}b>)"
+    );
+    for line in render(source, 200) {
+        let ansi = write_ansi(&line, "");
+        assert!(!ansi.contains("\x1b]8;"), "unexpected OSC 8 in {ansi:?}");
+    }
+}
