@@ -9,9 +9,9 @@ and keeps colors and formatting across page boundaries.
 
 ## Performance history
 
-![Performance improvements from v0.1.0 through v0.1.2](docs/performance.svg)
+![Performance improvements from v0.1.0 through v0.1.6](docs/performance.svg)
 
-Measured CPU speed across three releases on the same machine and compiler.
+Measured CPU speed across releases on the same machine and compiler.
 Higher is faster; gains depend on the workload. See the [timings and methodology](docs/performance.md).
 
 ## Install

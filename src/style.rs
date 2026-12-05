@@ -1,9 +1,6 @@
 use std::io::{self, Write};
 
-use crossterm::style::{
-    Attribute, Color, ContentStyle, ResetColor, SetAttribute, SetBackgroundColor,
-    SetForegroundColor,
-};
+use crossterm::style::{Attribute, Color, ContentStyle};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -54,65 +51,198 @@ impl Style {
     }
 }
 
+const ATTR_BOLD: u8 = 1 << 0;
+const ATTR_ITALIC: u8 = 1 << 1;
+const ATTR_UNDERLINE: u8 = 1 << 2;
+const ATTR_DIM: u8 = 1 << 3;
+const ATTR_STRIKE: u8 = 1 << 4;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ActiveStyle {
+    foreground: Option<Color>,
+    highlight_bg: bool,
+    attrs: u8,
+}
+
+impl ActiveStyle {
+    #[inline]
+    fn from_style(style: Style, highlight: bool) -> Self {
+        let mut attrs = 0u8;
+        if style.bold || highlight {
+            attrs |= ATTR_BOLD;
+        }
+        if style.italic {
+            attrs |= ATTR_ITALIC;
+        }
+        if style.underline {
+            attrs |= ATTR_UNDERLINE;
+        }
+        if style.dim {
+            attrs |= ATTR_DIM;
+        }
+        if style.strike {
+            attrs |= ATTR_STRIKE;
+        }
+        if highlight {
+            Self {
+                foreground: Some(Color::Black),
+                highlight_bg: true,
+                attrs,
+            }
+        } else {
+            Self {
+                foreground: style.foreground,
+                highlight_bg: false,
+                attrs,
+            }
+        }
+    }
+
+    #[inline]
+    fn is_default(self) -> bool {
+        self.foreground.is_none() && !self.highlight_bg && self.attrs == 0
+    }
+}
+
+#[inline]
+fn push_bytes(buf: &mut [u8], len: &mut usize, bytes: &[u8]) {
+    let end = *len + bytes.len();
+    buf[*len..end].copy_from_slice(bytes);
+    *len = end;
+}
+
+#[inline]
+fn push_u8_dec(buf: &mut [u8], len: &mut usize, n: u8) {
+    if n >= 100 {
+        buf[*len] = b'0' + n / 100;
+        buf[*len + 1] = b'0' + (n / 10) % 10;
+        buf[*len + 2] = b'0' + n % 10;
+        *len += 3;
+    } else if n >= 10 {
+        buf[*len] = b'0' + n / 10;
+        buf[*len + 1] = b'0' + n % 10;
+        *len += 2;
+    } else {
+        buf[*len] = b'0' + n;
+        *len += 1;
+    }
+}
+
+#[inline]
+fn fg_fixed(color: Color) -> Option<&'static [u8]> {
+    Some(match color {
+        Color::Reset => b"\x1b[39m",
+        Color::Black => b"\x1b[38;5;0m",
+        Color::DarkRed => b"\x1b[38;5;1m",
+        Color::DarkGreen => b"\x1b[38;5;2m",
+        Color::DarkYellow => b"\x1b[38;5;3m",
+        Color::DarkBlue => b"\x1b[38;5;4m",
+        Color::DarkMagenta => b"\x1b[38;5;5m",
+        Color::DarkCyan => b"\x1b[38;5;6m",
+        Color::Grey => b"\x1b[38;5;7m",
+        Color::DarkGrey => b"\x1b[38;5;8m",
+        Color::Red => b"\x1b[38;5;9m",
+        Color::Green => b"\x1b[38;5;10m",
+        Color::Yellow => b"\x1b[38;5;11m",
+        Color::Blue => b"\x1b[38;5;12m",
+        Color::Magenta => b"\x1b[38;5;13m",
+        Color::Cyan => b"\x1b[38;5;14m",
+        Color::White => b"\x1b[38;5;15m",
+        Color::Rgb { .. } | Color::AnsiValue(_) => return None,
+    })
+}
+
+#[inline]
+fn push_fg_color(buf: &mut [u8], len: &mut usize, color: Color) {
+    if let Some(fixed) = fg_fixed(color) {
+        push_bytes(buf, len, fixed);
+        return;
+    }
+    match color {
+        Color::Rgb { r, g, b } => {
+            push_bytes(buf, len, b"\x1b[38;2;");
+            push_u8_dec(buf, len, r);
+            push_bytes(buf, len, b";");
+            push_u8_dec(buf, len, g);
+            push_bytes(buf, len, b";");
+            push_u8_dec(buf, len, b);
+            push_bytes(buf, len, b"m");
+        }
+        Color::AnsiValue(val) => {
+            push_bytes(buf, len, b"\x1b[38;5;");
+            push_u8_dec(buf, len, val);
+            push_bytes(buf, len, b"m");
+        }
+        _ => unreachable!(),
+    }
+}
+
 struct StyledWriter<'a, W> {
     out: &'a mut W,
-    active: ContentStyle,
+    active: ActiveStyle,
 }
 
 impl<W: Write> StyledWriter<'_, W> {
-    fn piece(&mut self, text: &str, style: ContentStyle) -> io::Result<()> {
+    #[inline]
+    fn piece(&mut self, text: &str, style: ActiveStyle) -> io::Result<()> {
         if text.is_empty() {
             return Ok(());
         }
         if self.active == style {
             return self.out.write_all(text.as_bytes());
         }
-        if self.active.attributes != style.attributes {
+        let mut seq = [0u8; 64];
+        let mut len = 0usize;
+        if self.active.attrs != style.attrs {
             // Disabling attributes individually is subtle (bold and dim share
             // a reset). Reset once, then establish the complete new style.
-            if self.active != ContentStyle::default() {
-                write!(self.out, "{}", ResetColor)?;
+            if !self.active.is_default() {
+                push_bytes(&mut seq, &mut len, b"\x1b[0m");
             }
-            if let Some(color) = style.background_color {
-                write!(self.out, "{}", SetBackgroundColor(color))?;
+            if style.highlight_bg {
+                push_bytes(&mut seq, &mut len, b"\x1b[48;5;3m");
             }
-            if let Some(color) = style.foreground_color {
-                write!(self.out, "{}", SetForegroundColor(color))?;
+            if let Some(color) = style.foreground {
+                push_fg_color(&mut seq, &mut len, color);
             }
-            for attribute in [
-                Attribute::Bold,
-                Attribute::Italic,
-                Attribute::Underlined,
-                Attribute::Dim,
-                Attribute::CrossedOut,
-            ] {
-                if style.attributes.has(attribute) {
-                    write!(self.out, "{}", SetAttribute(attribute))?;
-                }
+            if style.attrs & ATTR_BOLD != 0 {
+                push_bytes(&mut seq, &mut len, b"\x1b[1m");
+            }
+            if style.attrs & ATTR_ITALIC != 0 {
+                push_bytes(&mut seq, &mut len, b"\x1b[3m");
+            }
+            if style.attrs & ATTR_UNDERLINE != 0 {
+                push_bytes(&mut seq, &mut len, b"\x1b[4m");
+            }
+            if style.attrs & ATTR_DIM != 0 {
+                push_bytes(&mut seq, &mut len, b"\x1b[2m");
+            }
+            if style.attrs & ATTR_STRIKE != 0 {
+                push_bytes(&mut seq, &mut len, b"\x1b[9m");
             }
         } else {
-            if self.active.foreground_color != style.foreground_color {
-                write!(
-                    self.out,
-                    "{}",
-                    SetForegroundColor(style.foreground_color.unwrap_or(Color::Reset))
-                )?;
+            if self.active.foreground != style.foreground {
+                push_fg_color(&mut seq, &mut len, style.foreground.unwrap_or(Color::Reset));
             }
-            if self.active.background_color != style.background_color {
-                write!(
-                    self.out,
-                    "{}",
-                    SetBackgroundColor(style.background_color.unwrap_or(Color::Reset))
-                )?;
+            if self.active.highlight_bg != style.highlight_bg {
+                if style.highlight_bg {
+                    push_bytes(&mut seq, &mut len, b"\x1b[48;5;3m");
+                } else {
+                    push_bytes(&mut seq, &mut len, b"\x1b[49m");
+                }
             }
+        }
+        if len > 0 {
+            self.out.write_all(&seq[..len])?;
         }
         self.active = style;
         self.out.write_all(text.as_bytes())
     }
 
+    #[inline]
     fn finish(self) -> io::Result<()> {
-        if self.active != ContentStyle::default() {
-            write!(self.out, "{}", ResetColor)?;
+        if !self.active.is_default() {
+            self.out.write_all(b"\x1b[0m")?;
         }
         Ok(())
     }
@@ -133,39 +263,46 @@ pub struct Line {
 }
 
 impl Line {
+    pub(crate) fn with_capacity(spans: usize, source: usize) -> Self {
+        Self {
+            spans: Vec::with_capacity(spans),
+            width: 0,
+            source,
+        }
+    }
+
     pub fn push(&mut self, text: &str, style: Style) {
         self.push_sized(text, style, UnicodeWidthStr::width(text));
     }
 
     pub(crate) fn push_sized(&mut self, text: &str, style: Style, width: usize) {
-        self.push_reserved(text, style, width, text.len());
-    }
-
-    pub(crate) fn push_reserved(
-        &mut self,
-        text: &str,
-        style: Style,
-        width: usize,
-        capacity: usize,
-    ) {
         self.width += width;
         if let Some(span) = self.spans.last_mut().filter(|span| span.style == style) {
-            if capacity > text.len() {
-                span.text.reserve_exact(capacity);
-            }
             span.text.push_str(text);
         } else {
-            let mut content = String::with_capacity(capacity.max(text.len()));
-            content.push_str(text);
             self.spans.push(Span {
-                text: content,
+                text: text.to_owned(),
                 style,
             });
         }
     }
 
+    pub(crate) fn push_owned(&mut self, text: String, style: Style, width: usize) {
+        self.width += width;
+        if let Some(span) = self.spans.last_mut().filter(|span| span.style == style) {
+            span.text.push_str(&text);
+        } else {
+            self.spans.push(Span { text, style });
+        }
+    }
+
     pub fn plain(&self) -> String {
-        self.spans.iter().map(|span| span.text.as_str()).collect()
+        let len: usize = self.spans.iter().map(|span| span.text.len()).sum();
+        let mut out = String::with_capacity(len);
+        for span in &self.spans {
+            out.push_str(&span.text);
+        }
+        out
     }
 
     /// Emit each span's style so any row can begin a page.
@@ -178,33 +315,26 @@ impl Line {
         }
         let mut writer = StyledWriter {
             out,
-            active: ContentStyle::default(),
+            active: ActiveStyle::default(),
         };
-        let plain = if query.is_empty() {
-            String::new()
-        } else {
-            self.plain()
-        };
-        let matches: Vec<_> = if query.is_empty() {
-            Vec::new()
-        } else {
-            plain
-                .match_indices(query)
-                .map(|(i, _)| i..i + query.len())
-                .collect()
-        };
+        if query.is_empty() || !self.contains_query(query) {
+            for span in &self.spans {
+                if span.style == Style::default() && writer.active.is_default() {
+                    writer.out.write_all(span.text.as_bytes())?;
+                } else {
+                    writer.piece(&span.text, ActiveStyle::from_style(span.style, false))?;
+                }
+            }
+            return writer.finish();
+        }
+        let plain = self.plain();
+        let matches: Vec<_> = plain
+            .match_indices(query)
+            .map(|(i, _)| i..i + query.len())
+            .collect();
         let mut offset = 0;
         let mut next_match = 0;
         for span in &self.spans {
-            if matches.is_empty() {
-                if span.style == Style::default() && writer.active == ContentStyle::default() {
-                    writer.out.write_all(span.text.as_bytes())?;
-                } else {
-                    writer.piece(&span.text, span.style.content(false))?;
-                }
-                offset += span.text.len();
-                continue;
-            }
             let mut start = 0;
             let mut active = false;
             for (index, grapheme) in span.text.grapheme_indices(true) {
@@ -219,22 +349,80 @@ impl Line {
                     .is_some_and(|range| range.start < offset + index + grapheme.len());
                 if highlighted != active {
                     if index > start {
-                        writer.piece(&span.text[start..index], span.style.content(active))?;
+                        writer.piece(
+                            &span.text[start..index],
+                            ActiveStyle::from_style(span.style, active),
+                        )?;
                     }
                     start = index;
                     active = highlighted;
                 }
             }
-            writer.piece(&span.text[start..], span.style.content(active))?;
+            writer.piece(
+                &span.text[start..],
+                ActiveStyle::from_style(span.style, active),
+            )?;
             offset += span.text.len();
         }
         writer.finish()
+    }
+
+    /// Fast allocation-free check whether `query` appears anywhere in this line.
+    fn contains_query(&self, query: &str) -> bool {
+        let needle = query.as_bytes();
+        if needle.is_empty() {
+            return true;
+        }
+        if let [span] = self.spans.as_slice() {
+            return memchr::memmem::find(span.text.as_bytes(), needle).is_some();
+        }
+        // Quick single-span hit before falling back to cross-span matching.
+        let mut total = 0usize;
+        for span in &self.spans {
+            let bytes = span.text.as_bytes();
+            total += bytes.len();
+            if bytes.len() >= needle.len() && memchr::memmem::find(bytes, needle).is_some() {
+                return true;
+            }
+        }
+        if total < needle.len() {
+            return false;
+        }
+        // Only check cross-span boundaries using needle's first byte.
+        let first = needle[0];
+        for (span_idx, span) in self.spans.iter().enumerate() {
+            let bytes = span.text.as_bytes();
+            let start_min = bytes.len().saturating_sub(needle.len() - 1);
+            let mut pos = start_min;
+            while let Some(rel) = memchr::memchr(first, &bytes[pos..]) {
+                let abs = pos + rel;
+                let tail = &bytes[abs..];
+                if needle.starts_with(tail) {
+                    let mut matched = tail.len();
+                    for next_span in &self.spans[span_idx + 1..] {
+                        let nb = next_span.text.as_bytes();
+                        let need = needle.len() - matched;
+                        let take = nb.len().min(need);
+                        if nb[..take] != needle[matched..matched + take] {
+                            break;
+                        }
+                        matched += take;
+                        if matched == needle.len() {
+                            return true;
+                        }
+                    }
+                }
+                pos = abs + 1;
+            }
+        }
+        false
     }
 }
 
 /// Search styled spans without allocating a concatenated string for each row.
 pub(crate) struct Search<'a> {
     query: &'a str,
+    finder: memchr::memmem::Finder<'a>,
     fallback: Vec<usize>,
 }
 
@@ -252,7 +440,11 @@ impl<'a> Search<'a> {
             }
             fallback[index] = matched;
         }
-        Self { query, fallback }
+        Self {
+            query,
+            finder: memchr::memmem::Finder::new(bytes),
+            fallback,
+        }
     }
 
     pub(crate) fn contains(&self, line: &Line) -> bool {
@@ -260,7 +452,7 @@ impl<'a> Search<'a> {
             return true;
         }
         if let [span] = line.spans.as_slice() {
-            return span.text.contains(self.query);
+            return self.finder.find(span.text.as_bytes()).is_some();
         }
         let needle = self.query.as_bytes();
         let mut matched = 0;

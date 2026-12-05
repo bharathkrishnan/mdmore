@@ -8,9 +8,8 @@ use crossterm::style::Color;
 use pulldown_cmark::{
     Alignment, CodeBlockKind, CowStr, Event, OffsetIter, Options, Parser, Tag, TagEnd,
 };
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Theme};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::{FontStyle, HighlightIterator, HighlightState, Highlighter, Theme};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -19,10 +18,22 @@ use crate::style::{Line, Style, safe_text, truncate, unsafe_char};
 const ACCENT: Style = Style::color(Color::Cyan);
 const MUTED: Style = Style::color(Color::DarkGrey);
 const CODE: Style = Style::color(Color::Yellow);
+/// Default foreground style of syntect's `base16-ocean.dark` theme for plain text.
+const PLAIN_CODE: Style = Style::color(Color::Rgb {
+    r: 192,
+    g: 197,
+    b: 206,
+});
 const HIGHLIGHT_LIMIT: usize = 16 * 1024;
+const HIGHLIGHT_CACHE_SIZE: usize = 1024;
+const HIGHLIGHT_CACHE_MAX_LINE: usize = 256;
+const HEADING_PREFIXES: [&str; 7] = ["", "# ", "## ", "### ", "#### ", "##### ", "###### "];
+const SPACES: &str = "                                                                ";
+const DASHES: &str = "────────────────────────────────────────────────────────────────";
 
 static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME: OnceLock<Theme> = OnceLock::new();
+static HIGHLIGHTER: OnceLock<Highlighter<'static>> = OnceLock::new();
 
 fn syntax_theme() -> &'static Theme {
     THEME.get_or_init(|| {
@@ -32,6 +43,11 @@ fn syntax_theme() -> &'static Theme {
         )))
         .expect("build-time syntax theme")
     })
+}
+
+#[inline]
+fn highlighter() -> &'static Highlighter<'static> {
+    HIGHLIGHTER.get_or_init(|| Highlighter::new(syntax_theme()))
 }
 
 // Scan long printable runs eight bytes at a time using portable integer
@@ -66,21 +82,273 @@ fn printable_prefix(bytes: &[u8], minimum: u8) -> usize {
             .count()
 }
 
+/// Display width of verified standalone non-ASCII scalar values that are never
+/// whitespace, never unsafe, and never join with a following standalone or
+/// plain-ASCII character under UAX #29. Returns 0 for everything else.
+#[inline]
+fn standalone_width(c: char) -> usize {
+    match c {
+        '\u{3001}'..='\u{3003}'
+        | '\u{3008}'..='\u{3011}'
+        | '\u{3014}'..='\u{301F}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}'..='\u{30FE}'
+        | '\u{4E00}'..='\u{9FFF}'
+        | '\u{AC00}'..='\u{D7A3}'
+        | '\u{FF01}'..='\u{FF5E}' => 2,
+        '\u{00A1}'..='\u{00AC}'
+        | '\u{00AE}'..='\u{00FF}'
+        | '\u{0100}'..='\u{024F}'
+        | '\u{0391}'..='\u{03A1}'
+        | '\u{03A3}'..='\u{03CE}'
+        | '\u{0400}'..='\u{0481}'
+        | '\u{048A}'..='\u{04FF}'
+        | '\u{05D0}'..='\u{05EA}'
+        | '\u{0621}'..='\u{063A}'
+        | '\u{0641}'..='\u{064A}' => 1,
+        _ => 0,
+    }
+}
+
+#[inline]
+fn is_hangul_l(c: char) -> bool {
+    ('\u{1100}'..='\u{1112}').contains(&c)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastKind {
+    AsciiSpace,
+    AsciiWord,
+    AsciiBreak,
+    Wide,
+    Narrow,
+    HangulL,
+    Other,
+}
+
+impl FastKind {
+    #[inline]
+    fn classify(c: char) -> Self {
+        if c.is_ascii() {
+            match c as u8 {
+                b' ' => Self::AsciiSpace,
+                b'!'..=b'~' => Self::AsciiWord,
+                b'\n' | b'\r' | b'\t' => Self::AsciiBreak,
+                _ => Self::Other,
+            }
+        } else {
+            match standalone_width(c) {
+                2 => Self::Wide,
+                1 => Self::Narrow,
+                _ if is_hangul_l(c) => Self::HangulL,
+                _ => Self::Other,
+            }
+        }
+    }
+
+    #[inline]
+    fn is_safe_boundary(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+}
+
+/// Single-decode forward scanner over `rest` with 1-character lookahead.
+struct FastChars<'a> {
+    rest: &'a str,
+    iter: std::str::CharIndices<'a>,
+    cur: Option<(usize, char, FastKind)>,
+}
+
+impl<'a> FastChars<'a> {
+    #[inline]
+    fn new(rest: &'a str) -> Self {
+        let mut iter = rest.char_indices();
+        let cur = iter.next().map(|(i, c)| (i, c, FastKind::classify(c)));
+        Self { rest, iter, cur }
+    }
+
+    #[inline]
+    fn pos(&self) -> usize {
+        self.cur.map_or(self.rest.len(), |(i, _, _)| i)
+    }
+
+    /// Consume one verified fast non-space word grapheme `(start_idx, byte_len, cell_width)`.
+    /// Returns `None` without advancing if the current char is space, break, EOF, or complex.
+    #[inline]
+    fn next_word_grapheme(&mut self) -> Option<(usize, usize, usize)> {
+        let (idx, c, kind) = self.cur?;
+        match kind {
+            FastKind::Wide | FastKind::Narrow | FastKind::AsciiWord => {
+                let w = match kind {
+                    FastKind::Wide => 2,
+                    _ => 1,
+                };
+                let next_iter = self.iter.clone();
+                let next = self
+                    .iter
+                    .next()
+                    .map(|(i, nc)| (i, nc, FastKind::classify(nc)));
+                if matches!(c, '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}') {
+                    if let Some((_, mark @ ('\u{3099}' | '\u{309A}'), _)) = next {
+                        let after = self
+                            .iter
+                            .next()
+                            .map(|(i, nc)| (i, nc, FastKind::classify(nc)));
+                        if after.is_none_or(|(_, _, k)| k.is_safe_boundary()) {
+                            let len = c.len_utf8() + mark.len_utf8();
+                            self.cur = after;
+                            return Some((idx, len, 2));
+                        }
+                        self.iter = next_iter;
+                        return None;
+                    }
+                }
+                if next.is_none_or(|(_, _, k)| k.is_safe_boundary()) {
+                    self.cur = next;
+                    return Some((idx, c.len_utf8(), w));
+                }
+                self.iter = next_iter;
+                None
+            }
+            FastKind::HangulL => {
+                let saved_iter = self.iter.clone();
+                let Some((_, v)) = self.iter.next() else {
+                    self.iter = saved_iter;
+                    return None;
+                };
+                if !('\u{1161}'..='\u{1175}').contains(&v) {
+                    self.iter = saved_iter;
+                    return None;
+                }
+                let mut len = c.len_utf8() + v.len_utf8();
+                let mut after = self.iter.next();
+                if let Some((_, t)) = after {
+                    if ('\u{11A8}'..='\u{11C2}').contains(&t) {
+                        len += t.len_utf8();
+                        after = self.iter.next();
+                    }
+                }
+                let next = after.map(|(i, nc)| (i, nc, FastKind::classify(nc)));
+                if next.is_none_or(|(_, _, k)| k.is_safe_boundary()) {
+                    self.cur = next;
+                    return Some((idx, len, 2));
+                }
+                self.iter = saved_iter;
+                None
+            }
+            FastKind::AsciiSpace | FastKind::AsciiBreak | FastKind::Other => None,
+        }
+    }
+
+    /// Consume one verified ASCII space if followed by a safe boundary.
+    #[inline]
+    fn next_space(&mut self) -> Option<usize> {
+        let (idx, _, FastKind::AsciiSpace) = self.cur? else {
+            return None;
+        };
+        let saved_iter = self.iter.clone();
+        let next = self
+            .iter
+            .next()
+            .map(|(i, nc)| (i, nc, FastKind::classify(nc)));
+        if next.is_none_or(|(_, _, k)| k.is_safe_boundary()) {
+            self.cur = next;
+            Some(idx)
+        } else {
+            self.iter = saved_iter;
+            None
+        }
+    }
+}
+
+#[inline]
+fn push_spaces(line: &mut Line, mut count: usize, style: Style) {
+    while count > 0 {
+        let chunk = count.min(SPACES.len());
+        line.push_sized(&SPACES[..chunk], style, chunk);
+        count -= chunk;
+    }
+}
+
+#[inline]
+fn push_dashes(line: &mut Line, mut count: usize, style: Style) {
+    const DASH_COUNT: usize = DASHES.len() / 3;
+    while count > 0 {
+        let chunk = count.min(DASH_COUNT);
+        line.push_sized(&DASHES[..chunk * 3], style, chunk);
+        count -= chunk;
+    }
+}
+
+#[inline]
+fn has_unsafe_byte_hint(text: &str) -> bool {
+    text.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == 0xc2 || b == 0xe2)
+}
+
+#[inline]
+fn safe_link<'a>(text: CowStr<'a>) -> CowStr<'a> {
+    if !has_unsafe_byte_hint(&text) || !text.chars().any(unsafe_char) {
+        text
+    } else {
+        safe_text(&text).into()
+    }
+}
+
+#[inline]
+fn fnv1a(bytes: &[u8]) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash as usize
+}
+
+#[inline]
+fn convert_syntect_style(style: syntect::highlighting::Style) -> Style {
+    Style {
+        foreground: Some(Color::Rgb {
+            r: style.foreground.r,
+            g: style.foreground.g,
+            b: style.foreground.b,
+        }),
+        bold: style.font_style.contains(FontStyle::BOLD),
+        italic: style.font_style.contains(FontStyle::ITALIC),
+        underline: style.font_style.contains(FontStyle::UNDERLINE),
+        ..Style::default()
+    }
+}
+
 fn word_width(text: &str, limit: usize) -> usize {
-    let ascii = printable_prefix(
-        &text.as_bytes()[..text.len().min(limit.saturating_add(1))],
-        b'!',
-    );
+    let bytes = text.as_bytes();
+    let ascii = printable_prefix(&bytes[..bytes.len().min(limit.saturating_add(1))], b'!');
     if ascii > limit
-        || ascii == text.len()
-        || (text.as_bytes()[ascii].is_ascii_whitespace()
-            && text.as_bytes().get(ascii + 1).is_none_or(u8::is_ascii))
+        || ascii == bytes.len()
+        || (bytes[ascii].is_ascii_whitespace() && bytes.get(ascii + 1).is_none_or(u8::is_ascii))
     {
         return ascii;
     }
     // ASCII letters and spaces can share a grapheme with a combining mark.
-    let boundary = ascii.saturating_sub(1);
+    let mut boundary = ascii.saturating_sub(1);
     let mut width = boundary;
+    if boundary == 0 && !bytes[0].is_ascii() {
+        let mut fc = FastChars::new(text);
+        while let Some((_, _, w)) = fc.next_word_grapheme() {
+            width += w;
+            boundary = fc.pos();
+            if width > limit {
+                return width;
+            }
+        }
+        if boundary == text.len()
+            || (bytes[boundary].is_ascii_whitespace()
+                && bytes.get(boundary + 1).is_none_or(u8::is_ascii))
+        {
+            return width;
+        }
+    }
     for grapheme in text[boundary..].graphemes(true) {
         if grapheme.chars().all(char::is_whitespace) {
             break;
@@ -104,6 +372,7 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
+    #[inline]
     fn new(
         text: CowStr<'a>,
         style: Style,
@@ -129,9 +398,28 @@ struct CodeInput<'a> {
     source: usize,
 }
 
+struct SyntaxHighlighter {
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+}
+
+enum CodeMode {
+    Plain(Style),
+    Syntax(Box<SyntaxHighlighter>),
+}
+
 struct CodeState {
-    highlighter: Option<HighlightLines<'static>>,
+    mode: CodeMode,
     header: bool,
+}
+
+struct HighlightCacheEntry {
+    line: String,
+    before_parse: ParseState,
+    before_hl: HighlightState,
+    after_parse: ParseState,
+    after_hl: HighlightState,
+    spans: Vec<(Style, usize)>,
 }
 
 struct Table {
@@ -159,10 +447,11 @@ pub struct Renderer<'a> {
     styles: Vec<Style>,
     lists: Vec<List>,
     quotes: usize,
-    marker: Option<String>,
+    marker: Option<Cow<'static, str>>,
     code: Option<CodeState>,
     code_input: Option<CodeInput<'a>>,
-    links: Vec<String>,
+    highlight_cache: Vec<Option<Box<HighlightCacheEntry>>>,
+    links: Vec<CowStr<'a>>,
     table_cell: usize,
     table: Option<Table>,
     position: usize,
@@ -190,6 +479,7 @@ impl<'a> Renderer<'a> {
             marker: None,
             code: None,
             code_input: None,
+            highlight_cache: Vec::new(),
             links: Vec::new(),
             table_cell: 0,
             table: None,
@@ -199,28 +489,33 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    #[inline]
     fn style(&self) -> Style {
         *self.styles.last().expect("base style always present")
     }
 
+    #[inline]
     fn push_style(&mut self, change: impl FnOnce(&mut Style)) {
         let mut style = self.style();
         change(&mut style);
         self.styles.push(style);
     }
 
+    #[inline]
     fn pop_style(&mut self) {
         if self.styles.len() > 1 {
             self.styles.pop();
         }
     }
 
+    #[inline]
     fn run(&mut self, text: CowStr<'a>, style: Style, literal: bool, source: usize, exact: bool) {
         self.runs
             .push_back(Run::new(text, style, literal, source, exact));
     }
 
-    fn generated(&mut self, text: String, style: Style) {
+    #[inline]
+    fn generated(&mut self, text: impl Into<CowStr<'a>>, style: Style) {
         self.run(text.into(), style, false, self.position, false);
     }
 
@@ -246,23 +541,55 @@ impl<'a> Renderer<'a> {
             }
             return;
         }
-        let mut prefix = "│ ".repeat(self.quotes.min(self.width / 2));
+        let max_width = self.width.saturating_sub(1);
+        let quote_count = self.quotes.min(self.width / 2);
         let indent: usize = self.lists.iter().map(|list| list.indent).sum();
-        if let Some(marker) = self.marker.take() {
+        let code_bar = self.code.as_ref().is_some_and(|code| !code.header);
+        let marker = self.marker.take();
+        let (spaces, marker_width) = if let Some(ref marker) = marker {
             let preceding = indent.saturating_sub(self.lists.last().map_or(0, |list| list.indent));
-            prefix.push_str(&" ".repeat(preceding.min(self.width)));
-            prefix.push_str(&marker);
+            let mw = if marker.as_ref() == "• " {
+                2
+            } else {
+                marker.len()
+            };
+            (preceding.min(self.width), mw)
         } else {
-            prefix.push_str(&" ".repeat(indent.min(self.width)));
-        }
-        if self.code.as_ref().is_some_and(|code| !code.header) {
+            (indent.min(self.width), 0)
+        };
+        let total_width = quote_count * 2 + spaces + marker_width + if code_bar { 2 } else { 0 };
+        let byte_cap = quote_count * 4
+            + spaces
+            + marker.as_ref().map_or(0, |m| m.len())
+            + if code_bar { 4 } else { 0 };
+        let mut prefix = String::with_capacity(byte_cap);
+        for _ in 0..quote_count {
             prefix.push_str("│ ");
         }
-        // Deep nesting must leave at least one cell available for content.
-        let prefix = truncate(&prefix, self.width.saturating_sub(1));
-        self.prefix_width = UnicodeWidthStr::width(prefix.as_str());
-        if !prefix.is_empty() {
-            self.line.push(&prefix, MUTED);
+        let mut rem_spaces = spaces;
+        while rem_spaces > 0 {
+            let chunk = rem_spaces.min(SPACES.len());
+            prefix.push_str(&SPACES[..chunk]);
+            rem_spaces -= chunk;
+        }
+        if let Some(ref marker) = marker {
+            prefix.push_str(marker);
+        }
+        if code_bar {
+            prefix.push_str("│ ");
+        }
+        if total_width <= max_width {
+            self.prefix_width = total_width;
+            if !prefix.is_empty() {
+                self.line.push_owned(prefix, MUTED, total_width);
+            }
+        } else {
+            // Deep nesting must leave at least one cell available for content.
+            let prefix = truncate(&prefix, max_width);
+            self.prefix_width = UnicodeWidthStr::width(prefix.as_str());
+            if !prefix.is_empty() {
+                self.line.push_owned(prefix, MUTED, self.prefix_width);
+            }
         }
     }
 
@@ -309,147 +636,526 @@ impl<'a> Renderer<'a> {
             .filter(|table| table.active)
             .map_or(self.width, |table| table.widths[table.cell]);
         let run = self.runs.front_mut().expect("nonempty run queue");
-        let rest = &run.text[run.cursor..];
-        let grapheme = match rest.as_bytes() {
-            [b'\r', b'\n', ..] => &rest[..2],
-            [first, second, ..] if first.is_ascii() && second.is_ascii() => &rest[..1],
-            [_] => rest,
-            _ => rest.graphemes(true).next().expect("nonempty run"),
-        };
+        let mut rest = &run.text[run.cursor..];
+        let mut bytes = rest.as_bytes();
+        let available = width.saturating_sub(self.line.width);
+
+        // Fast path 1: printable ASCII (whole-line scan in prose, SWAR chunk in literal).
+        if available > 0 && (b' '..=b'~').contains(&bytes[0]) {
+            if run.literal {
+                let source = run.source + if run.exact_offset { run.cursor } else { 0 };
+                let mut length = printable_prefix(&bytes[..bytes.len().min(available)], b' ');
+                if bytes.get(length).is_some_and(|byte| !byte.is_ascii()) {
+                    length = length.saturating_sub(1);
+                }
+                if length > 0 {
+                    if self.line.width == self.prefix_width {
+                        self.line.source = source;
+                    }
+                    self.line.push_sized(&rest[..length], run.style, length);
+                    run.cursor += length;
+                    run.word_start = bytes[length - 1] == b' ';
+                    self.position = source + if run.exact_offset { length - 1 } else { 0 };
+                    if run.cursor < run.text.len() {
+                        let tail = &run.text.as_bytes()[run.cursor..];
+                        let nl = if tail.starts_with(b"\r\n") {
+                            2
+                        } else if tail.starts_with(b"\n") {
+                            1
+                        } else {
+                            0
+                        };
+                        if nl > 0 {
+                            self.position =
+                                run.source + if run.exact_offset { run.cursor } else { 0 };
+                            run.cursor += nl;
+                            run.word_start = true;
+                            if run.cursor == run.text.len() {
+                                self.runs.pop_front();
+                            }
+                            self.flush(true);
+                            if let Some(code) = self.code.as_mut() {
+                                code.header = false;
+                            }
+                            return;
+                        }
+                    } else {
+                        self.runs.pop_front();
+                    }
+                    return;
+                }
+            } else {
+                // Skip leading ASCII spaces at the start of an empty line.
+                if self.line.width == self.prefix_width && bytes[0] == b' ' {
+                    let mut spaces = bytes.iter().take_while(|&&b| b == b' ').count();
+                    if bytes.get(spaces).is_some_and(|b| !b.is_ascii()) {
+                        spaces = spaces.saturating_sub(1);
+                    }
+                    if spaces > 0 {
+                        let source = run.source + if run.exact_offset { run.cursor } else { 0 };
+                        self.line.source = source;
+                        self.position = source + if run.exact_offset { spaces - 1 } else { 0 };
+                        run.cursor += spaces;
+                        run.word_start = true;
+                        if run.cursor == run.text.len() {
+                            self.runs.pop_front();
+                            return;
+                        }
+                        rest = &run.text[run.cursor..];
+                        bytes = rest.as_bytes();
+                    }
+                }
+                if (b' '..=b'~').contains(&bytes[0]) {
+                    let source = run.source + if run.exact_offset { run.cursor } else { 0 };
+                    let capacity = width - self.prefix_width;
+                    let mut pos = 0usize;
+                    let mut cur_width = self.line.width;
+                    let mut word_start = run.word_start;
+                    let mut wrapped = false;
+                    while pos < bytes.len() && cur_width < width {
+                        let b = bytes[pos];
+                        if !(b' '..=b'~').contains(&b) {
+                            break;
+                        }
+                        if b == b' ' {
+                            let rem = width - cur_width;
+                            let max_end = bytes.len().min(pos + rem);
+                            let mut end = pos + 1;
+                            while end < max_end && bytes[end] == b' ' {
+                                end += 1;
+                            }
+                            if bytes.get(end).is_some_and(|nb| !nb.is_ascii()) {
+                                end -= 1;
+                                if end == pos {
+                                    break;
+                                }
+                            }
+                            cur_width += end - pos;
+                            pos = end;
+                            word_start = true;
+                        } else {
+                            let rem = width - cur_width;
+                            let max_word = bytes.len().min(pos + capacity + 1);
+                            let word_len = printable_prefix(&bytes[pos..max_word], b'!');
+                            let end = pos + word_len;
+                            let safe_boundary = word_len > capacity
+                                || end == bytes.len()
+                                || (bytes[end].is_ascii_whitespace()
+                                    && bytes.get(end + 1).is_none_or(u8::is_ascii));
+                            if !safe_boundary {
+                                if word_start && cur_width > self.prefix_width {
+                                    break;
+                                }
+                                let mut take = word_len.min(rem);
+                                if bytes.get(pos + take).is_some_and(|nb| !nb.is_ascii()) {
+                                    take = take.saturating_sub(1);
+                                }
+                                if take > 0 {
+                                    cur_width += take;
+                                    pos += take;
+                                    word_start = false;
+                                }
+                                break;
+                            }
+                            if word_start
+                                && cur_width > self.prefix_width
+                                && word_len <= capacity
+                                && word_len > rem
+                            {
+                                wrapped = true;
+                                break;
+                            }
+                            let take = word_len.min(rem);
+                            cur_width += take;
+                            pos += take;
+                            word_start = false;
+                        }
+                    }
+                    if pos > 0 {
+                        if self.line.width == self.prefix_width {
+                            self.line.source = source;
+                        }
+                        self.line.push_sized(&rest[..pos], run.style, pos);
+                        run.cursor += pos;
+                        run.word_start = word_start;
+                        self.position = source + if run.exact_offset { pos - 1 } else { 0 };
+                        if wrapped {
+                            self.position = source + if run.exact_offset { pos } else { 0 };
+                            if run.cursor == run.text.len() {
+                                self.runs.pop_front();
+                            }
+                            self.flush(false);
+                            return;
+                        }
+                        if cur_width == width && self.line.width > self.prefix_width {
+                            if bytes.get(pos) == Some(&b' ')
+                                && bytes.get(pos + 1).is_none_or(u8::is_ascii)
+                            {
+                                self.position = source + if run.exact_offset { pos } else { 0 };
+                                run.cursor += 1;
+                                run.word_start = true;
+                                if run.cursor == run.text.len() {
+                                    self.runs.pop_front();
+                                }
+                                self.flush(false);
+                                return;
+                            }
+                            if bytes.get(pos).is_some_and(|b| (b'!'..=b'~').contains(b)) {
+                                self.position = source + if run.exact_offset { pos } else { 0 };
+                                self.flush(false);
+                                return;
+                            }
+                        }
+                        if run.cursor == run.text.len() {
+                            self.runs.pop_front();
+                        }
+                        return;
+                    } else if wrapped {
+                        self.position = source;
+                        self.flush(false);
+                        return;
+                    }
+                }
+            }
+        }
+
         let source = run.source + if run.exact_offset { run.cursor } else { 0 };
         if self.line.width == self.prefix_width {
             self.line.source = source;
         }
         self.position = source;
 
-        if grapheme == "\n" || grapheme == "\r\n" {
-            run.cursor += grapheme.len();
+        // Fast newline check without constructing a grapheme iterator.
+        if bytes[0] == b'\n' || (bytes[0] == b'\r' && bytes.get(1) == Some(&b'\n')) {
+            let nl = if bytes[0] == b'\r' { 2 } else { 1 };
+            run.cursor += nl;
             run.word_start = true;
-            if run.literal {
+            let literal = run.literal;
+            let style = run.style;
+            if run.cursor == run.text.len() {
+                self.runs.pop_front();
+            }
+            if literal {
                 self.flush(true);
                 if let Some(code) = self.code.as_mut() {
                     code.header = false;
                 }
             } else if self.line.width > self.prefix_width {
-                self.line.push(" ", run.style);
+                self.line.push_sized(" ", style, 1);
             }
             return;
         }
-        if !run.literal && run.word_start && !grapheme.chars().all(char::is_whitespace) {
-            // Limit word lookahead to one screen width.
+
+        // Fast path 2: single-decode whole-line scan for verified fast Unicode runs
+        // (CJK, Hangul syllables, decomposed Hangul Jamo, Kana + dakuten, Latin/Greek/
+        // Cyrillic/Hebrew/Arabic, and interleaved ASCII words/spaces).
+        if available > 0 && !bytes[0].is_ascii() {
             let capacity = width - self.prefix_width;
-            let word_width = word_width(rest, capacity);
-            if word_width <= capacity
-                && self.line.width > self.prefix_width
-                && self.line.width + word_width > width
-            {
+            let mut fc = FastChars::new(rest);
+            let mut commit_len = 0usize;
+            let mut commit_cells = 0usize;
+            let mut commit_last = 0usize;
+            let mut commit_word_start = run.word_start;
+            let mut cur_width = self.line.width;
+            let mut wrapped = false;
+
+            while cur_width < width {
+                let Some((_, _, kind)) = fc.cur else {
+                    break;
+                };
+                if kind == FastKind::AsciiSpace {
+                    if run.literal {
+                        let Some(idx) = fc.next_space() else {
+                            break;
+                        };
+                        commit_len = idx + 1;
+                        commit_cells += 1;
+                        commit_last = idx;
+                        commit_word_start = true;
+                        cur_width += 1;
+                        continue;
+                    }
+                    let mut consumed_space = false;
+                    while cur_width < width {
+                        let Some(idx) = fc.next_space() else {
+                            break;
+                        };
+                        commit_len = idx + 1;
+                        commit_cells += 1;
+                        commit_last = idx;
+                        commit_word_start = true;
+                        cur_width += 1;
+                        consumed_space = true;
+                    }
+                    if !consumed_space {
+                        break;
+                    }
+                    continue;
+                }
+
+                let rem = width - cur_width;
+                let need_wrap = !run.literal && commit_word_start && cur_width > self.prefix_width;
+                let mut w_fit_len = commit_len;
+                let mut w_fit_cells = 0usize;
+                let mut w_fit_last = commit_last;
+                let mut w_total_cells = 0usize;
+                let mut any_in_word = false;
+
+                if !need_wrap {
+                    while let Some((idx, glen, gw)) = fc.next_word_grapheme() {
+                        if w_fit_cells + gw > rem {
+                            any_in_word = true;
+                            break;
+                        }
+                        any_in_word = true;
+                        w_fit_cells += gw;
+                        w_fit_len = idx + glen;
+                        w_fit_last = idx;
+                    }
+                    if w_fit_cells > 0 {
+                        commit_len = w_fit_len;
+                        commit_cells += w_fit_cells;
+                        commit_last = w_fit_last;
+                        commit_word_start = false;
+                        cur_width += w_fit_cells;
+                    }
+                    if !any_in_word || cur_width >= width || fc.pos() != commit_len {
+                        break;
+                    }
+                    if !matches!(fc.cur, Some((_, _, FastKind::AsciiSpace))) {
+                        break;
+                    }
+                } else {
+                    while let Some((idx, glen, gw)) = fc.next_word_grapheme() {
+                        any_in_word = true;
+                        if w_total_cells == w_fit_cells && w_fit_cells + gw <= rem {
+                            w_fit_cells += gw;
+                            w_fit_len = idx + glen;
+                            w_fit_last = idx;
+                        }
+                        w_total_cells += gw;
+                        if w_total_cells > capacity {
+                            break;
+                        }
+                    }
+                    if !any_in_word {
+                        break;
+                    }
+                    let stopped = fc.pos();
+                    let word_ended = match fc.cur {
+                        None => true,
+                        Some((_, _, FastKind::AsciiSpace | FastKind::AsciiBreak)) => {
+                            bytes.get(stopped + 1).is_none_or(u8::is_ascii)
+                        }
+                        _ => false,
+                    };
+                    let should_wrap = if w_total_cells > capacity {
+                        false
+                    } else if word_ended {
+                        w_total_cells > rem
+                    } else {
+                        let extra = word_width(&rest[stopped..], capacity - w_total_cells);
+                        w_total_cells + extra <= capacity && w_total_cells + extra > rem
+                    };
+                    if should_wrap {
+                        wrapped = true;
+                        break;
+                    }
+                    if w_fit_cells > 0 {
+                        commit_len = w_fit_len;
+                        commit_cells += w_fit_cells;
+                        commit_last = w_fit_last;
+                        commit_word_start = false;
+                        cur_width += w_fit_cells;
+                        if stopped == commit_len
+                            && matches!(fc.cur, Some((_, _, FastKind::AsciiSpace)))
+                        {
+                            continue;
+                        }
+                    } else {
+                        // First cluster did not fit in `rem` (e.g. 2-cell char in 1 cell) and word > capacity.
+                        wrapped = true;
+                    }
+                    break;
+                }
+            }
+
+            if commit_len > 0 {
+                self.line
+                    .push_sized(&rest[..commit_len], run.style, commit_cells);
+                run.cursor += commit_len;
+                run.word_start = commit_word_start;
+                self.position = source + if run.exact_offset { commit_last } else { 0 };
+                if wrapped {
+                    self.position = source + if run.exact_offset { commit_len } else { 0 };
+                    if run.cursor == run.text.len() {
+                        self.runs.pop_front();
+                    }
+                    self.flush(false);
+                    return;
+                }
+                if !run.literal
+                    && cur_width == width
+                    && self.line.width > self.prefix_width
+                    && bytes.get(commit_len) == Some(&b' ')
+                    && bytes.get(commit_len + 1).is_none_or(u8::is_ascii)
+                {
+                    self.position = source + if run.exact_offset { commit_len } else { 0 };
+                    run.cursor += 1;
+                    run.word_start = true;
+                    if run.cursor == run.text.len() {
+                        self.runs.pop_front();
+                    }
+                    self.flush(false);
+                    return;
+                }
+                if run.cursor == run.text.len() {
+                    self.runs.pop_front();
+                }
+                return;
+            } else if wrapped {
                 self.flush(false);
                 return;
             }
         }
 
-        // Printable ASCII has one cell per byte. Batch it without splitting
-        // words or the grapheme immediately before a non-ASCII character.
-        let available = width.saturating_sub(self.line.width);
-        let space = rest.starts_with(' ');
-        let bytes = &rest.as_bytes()[..rest.len().min(available)];
-        let mut length = if !run.literal && space {
-            bytes.iter().take_while(|&&byte| byte == b' ').count()
-        } else {
-            printable_prefix(bytes, if run.literal { b' ' } else { b'!' })
-        };
-        if rest
-            .as_bytes()
-            .get(length)
-            .is_some_and(|byte| !byte.is_ascii())
-        {
-            length = length.saturating_sub(1);
-        }
-        if length > 0 {
-            if run.literal || !space || self.line.width > self.prefix_width {
-                self.line.push_reserved(
-                    &rest[..length],
-                    run.style,
-                    length,
-                    rest.len().min(available),
-                );
+        // Fast path 3: general Unicode grapheme batching with single-pass word-wrap lookahead.
+        if available > 0 && (!bytes[0].is_ascii() || bytes.get(1).is_some_and(|b| !b.is_ascii())) {
+            let capacity = width - self.prefix_width;
+            let need_wrap_check =
+                !run.literal && run.word_start && self.line.width > self.prefix_width;
+            let mut fit_len = 0usize;
+            let mut fit_cells = 0usize;
+            let mut fit_last = 0usize;
+            let mut first_anchor = 0usize;
+            let mut total_cells = 0usize;
+            let mut hit_unsafe = false;
+            let mut any_non_ws = false;
+            for (index, part) in rest.grapheme_indices(true) {
+                if part.chars().all(char::is_whitespace) {
+                    break;
+                }
+                any_non_ws = true;
+                let has_unsafe = has_unsafe_byte_hint(part) && part.chars().any(unsafe_char);
+                let size = UnicodeWidthStr::width(part);
+                if has_unsafe {
+                    hit_unsafe = true;
+                }
+                if !hit_unsafe && fit_len == index && fit_cells + size <= available {
+                    if self.line.width == self.prefix_width && fit_cells == 0 {
+                        first_anchor = index;
+                    }
+                    fit_cells += size;
+                    fit_len = index + part.len();
+                    fit_last = index;
+                }
+                total_cells += size;
+                if need_wrap_check {
+                    if total_cells > capacity {
+                        break;
+                    }
+                } else {
+                    if fit_len != index + part.len() {
+                        break;
+                    }
+                    if bytes.get(fit_len).is_some_and(u8::is_ascii) {
+                        break;
+                    }
+                    if fit_len > 0
+                        && rest[fit_len..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| standalone_width(c) > 0 || is_hangul_l(c))
+                    {
+                        break;
+                    }
+                }
             }
-            run.cursor += length;
-            run.word_start = space;
-            self.position = source + if run.exact_offset { length - 1 } else { 0 };
-            return;
+            if any_non_ws {
+                if need_wrap_check && total_cells <= capacity && total_cells > available {
+                    self.flush(false);
+                    return;
+                }
+                if fit_len > 0 {
+                    if self.line.width == self.prefix_width {
+                        self.line.source = source + if run.exact_offset { first_anchor } else { 0 };
+                    }
+                    self.line.push_sized(&rest[..fit_len], run.style, fit_cells);
+                    run.cursor += fit_len;
+                    run.word_start = false;
+                    self.position = source + if run.exact_offset { fit_last } else { 0 };
+                    if run.cursor == run.text.len() {
+                        self.runs.pop_front();
+                    }
+                    return;
+                }
+            }
         }
 
-        // Keep one grapheme iterator for a Unicode word fragment instead of
-        // restarting it and appending to the span for every character.
-        if rest
-            .as_bytes()
-            .get(grapheme.len())
-            .is_some_and(|byte| !byte.is_ascii())
+        // General single-grapheme fallback (controls, tabs, whitespace, available == 0, oversized glyphs).
+        let grapheme = match bytes {
+            [b'\r', b'\n', ..] => &rest[..2],
+            [first, second, ..] if first.is_ascii() && second.is_ascii() => &rest[..1],
+            [_] => rest,
+            _ => rest.graphemes(true).next().expect("nonempty run"),
+        };
+        if !run.literal
+            && run.word_start
+            && self.line.width > self.prefix_width
+            && !grapheme.chars().all(char::is_whitespace)
         {
-            let mut length = 0;
-            let mut cells = 0;
-            let mut last = 0;
-            let following = rest[grapheme.len()..]
-                .grapheme_indices(true)
-                .map(|(index, part)| (grapheme.len() + index, part));
-            for (index, part) in std::iter::once((0, grapheme)).chain(following) {
-                if part.chars().all(char::is_whitespace) || part.chars().any(unsafe_char) {
-                    break;
-                }
-                let size = UnicodeWidthStr::width(part);
-                if cells + size > available {
-                    break;
-                }
-                if self.line.width == self.prefix_width && cells == 0 {
-                    self.line.source = source + if run.exact_offset { index } else { 0 };
-                }
-                cells += size;
-                length = index + part.len();
-                last = index;
-                // Let the ASCII fast path handle the next plain byte run.
-                if rest.as_bytes().get(length).is_some_and(u8::is_ascii) {
-                    break;
-                }
-            }
-            if length > 0 {
-                self.line.push_sized(&rest[..length], run.style, cells);
-                run.cursor += length;
-                run.word_start = false;
-                self.position = source + if run.exact_offset { last } else { 0 };
+            let capacity = width - self.prefix_width;
+            let ww = word_width(rest, capacity);
+            if ww <= capacity && self.line.width + ww > width {
+                self.flush(false);
                 return;
             }
         }
 
         let whitespace = grapheme.chars().all(char::is_whitespace);
         let text = if grapheme == "\t" && run.literal {
-            Cow::Owned(" ".repeat(4 - (self.line.width - self.prefix_width) % 4))
-        } else if grapheme.chars().any(unsafe_char) {
+            let tab = 4 - (self.line.width - self.prefix_width) % 4;
+            Cow::Borrowed(&SPACES[..tab])
+        } else if has_unsafe_byte_hint(grapheme) && grapheme.chars().any(unsafe_char) {
             Cow::Owned(safe_text(grapheme))
         } else if !run.literal && whitespace {
             Cow::Borrowed(" ")
         } else {
             Cow::Borrowed(grapheme)
         };
-        let size = UnicodeWidthStr::width(text.as_ref());
+        let size = if text.as_ref() == " " {
+            1
+        } else if text.is_empty() {
+            0
+        } else {
+            UnicodeWidthStr::width(text.as_ref())
+        };
         if self.line.width + size > width && self.line.width > self.prefix_width {
             if !run.literal && text == " " {
                 run.cursor += grapheme.len();
                 run.word_start = true;
+                if run.cursor == run.text.len() {
+                    self.runs.pop_front();
+                }
             }
             self.flush(false);
             return;
         }
         run.cursor += grapheme.len();
         run.word_start = whitespace;
-        if !run.literal && text == " " && self.line.width == self.prefix_width {
-            return;
+        let style = run.style;
+        let literal = run.literal;
+        let exhausted = run.cursor == run.text.len();
+        if !(!literal && text == " " && self.line.width == self.prefix_width) {
+            // Replace text that cannot fit in the available columns.
+            if size > width - self.prefix_width {
+                self.line.push_sized("\u{fffd}", style, 1);
+            } else if !text.is_empty() {
+                self.line.push_sized(&text, style, size);
+            }
         }
-        // Replace text that cannot fit in the available columns.
-        if size > width - self.prefix_width {
-            self.line.push("�", run.style);
-        } else if !text.is_empty() {
-            self.line.push_sized(&text, run.style, size);
+        if exhausted {
+            self.runs.pop_front();
         }
     }
 
@@ -465,7 +1171,7 @@ impl<'a> Renderer<'a> {
         while !rest.is_char_boundary(limit) {
             limit -= 1;
         }
-        let newline = rest[..limit].find('\n');
+        let newline = memchr::memchr(b'\n', &rest.as_bytes()[..limit]);
         let length = newline.map_or(limit, |index| index + 1);
         let text = &rest[..length];
         let source = input.source + start;
@@ -473,51 +1179,162 @@ impl<'a> Renderer<'a> {
         let code = self.code.as_mut().expect("code state present");
         if newline.is_none() && length < rest.len() {
             // Skip highlighting for lines over HIGHLIGHT_LIMIT bytes.
-            code.highlighter = None;
+            code.mode = CodeMode::Plain(CODE);
         }
-        let highlighted = code.highlighter.as_mut().and_then(|highlighter| {
-            highlighter
-                .highlight_line(text, SYNTAXES.get().expect("initialized syntax set"))
-                .ok()
-        });
-        let borrowed = if let CowStr::Borrowed(source) = &input.text {
-            Some(*source)
+
+        // Fast path: common single-row printable ASCII code line with top-level "│ " prefix.
+        let fast_row = self.runs.is_empty()
+            && self.line.spans.is_empty()
+            && !code.header
+            && self.quotes == 0
+            && self.lists.is_empty()
+            && self.marker.is_none()
+            && !self.table.as_ref().is_some_and(|table| table.active)
+            && self.width > 2
+            && newline.is_some()
+            && length - 1 <= self.width - 2
+            && printable_prefix(&text.as_bytes()[..length - 1], b' ') == length - 1;
+
+        let borrowed = if let CowStr::Borrowed(original) = &input.text {
+            Some(*original)
         } else {
             None
         };
-        let piece = |text: &str, offset: usize| -> CowStr<'a> {
+        let piece = |slice: &str, offset: usize| -> CowStr<'a> {
             if let Some(original) = borrowed {
-                CowStr::Borrowed(&original[start + offset..start + offset + text.len()])
+                CowStr::Borrowed(&original[start + offset..start + offset + slice.len()])
             } else {
-                text.to_owned().into()
+                slice.to_owned().into()
             }
         };
-        if let Some(parts) = highlighted {
-            let mut offset = 0;
-            for (style, text) in parts {
-                let style = Style {
-                    foreground: Some(Color::Rgb {
-                        r: style.foreground.r,
-                        g: style.foreground.g,
-                        b: style.foreground.b,
-                    }),
-                    bold: style.font_style.contains(FontStyle::BOLD),
-                    italic: style.font_style.contains(FontStyle::ITALIC),
-                    underline: style.font_style.contains(FontStyle::UNDERLINE),
-                    ..Style::default()
-                };
-                self.runs.push_back(Run::new(
-                    piece(text, offset),
-                    style,
-                    true,
-                    source + offset,
-                    true,
-                ));
-                offset += text.len();
+
+        match &mut code.mode {
+            CodeMode::Plain(style) => {
+                let style = *style;
+                if fast_row {
+                    let body = &text[..length - 1];
+                    let mut line = Line::with_capacity(if body.is_empty() { 1 } else { 2 }, source);
+                    line.push_sized("│ ", MUTED, 2);
+                    if !body.is_empty() {
+                        line.push_sized(body, style, body.len());
+                    }
+                    self.position = source + length - 1;
+                    self.blank = false;
+                    self.ready.push_back(line);
+                } else {
+                    self.runs
+                        .push_back(Run::new(piece(text, 0), style, true, source, true));
+                }
             }
-        } else {
-            self.runs
-                .push_back(Run::new(piece(text, 0), CODE, true, source, true));
+            CodeMode::Syntax(hl) => {
+                let syntaxes = SYNTAXES.get().expect("initialized syntax set");
+                let highlighter = highlighter();
+                let mut uncached_spans = None;
+                let mut cache_slot = None;
+                if text.len() <= HIGHLIGHT_CACHE_MAX_LINE {
+                    if self.highlight_cache.is_empty() {
+                        self.highlight_cache = (0..HIGHLIGHT_CACHE_SIZE).map(|_| None).collect();
+                    }
+                    let slot = fnv1a(text.as_bytes()) & (HIGHLIGHT_CACHE_SIZE - 1);
+                    let hit = match self.highlight_cache[slot].as_deref() {
+                        Some(entry)
+                            if entry.line == text
+                                && entry.before_parse == hl.parse_state
+                                && entry.before_hl == hl.highlight_state =>
+                        {
+                            hl.parse_state = entry.after_parse.clone();
+                            hl.highlight_state = entry.after_hl.clone();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if hit {
+                        cache_slot = Some(slot);
+                    } else {
+                        let before_parse = hl.parse_state.clone();
+                        let before_hl = hl.highlight_state.clone();
+                        if let Ok(ops) = hl.parse_state.parse_line(text, syntaxes) {
+                            let mut spans: Vec<(Style, usize)> = Vec::new();
+                            for (st, part) in HighlightIterator::new(
+                                &mut hl.highlight_state,
+                                &ops,
+                                text,
+                                highlighter,
+                            ) {
+                                let style = convert_syntect_style(st);
+                                if let Some(last) = spans.last_mut().filter(|(s, _)| *s == style) {
+                                    last.1 += part.len();
+                                } else {
+                                    spans.push((style, part.len()));
+                                }
+                            }
+                            self.highlight_cache[slot] = Some(Box::new(HighlightCacheEntry {
+                                line: text.to_owned(),
+                                before_parse,
+                                before_hl,
+                                after_parse: hl.parse_state.clone(),
+                                after_hl: hl.highlight_state.clone(),
+                                spans,
+                            }));
+                            cache_slot = Some(slot);
+                        }
+                    }
+                } else if let Ok(ops) = hl.parse_state.parse_line(text, syntaxes) {
+                    let mut spans: Vec<(Style, usize)> = Vec::new();
+                    for (st, part) in
+                        HighlightIterator::new(&mut hl.highlight_state, &ops, text, highlighter)
+                    {
+                        let style = convert_syntect_style(st);
+                        if let Some(last) = spans.last_mut().filter(|(s, _)| *s == style) {
+                            last.1 += part.len();
+                        } else {
+                            spans.push((style, part.len()));
+                        }
+                    }
+                    uncached_spans = Some(spans);
+                }
+                let spans_slice = if let Some(slot) = cache_slot {
+                    self.highlight_cache[slot]
+                        .as_deref()
+                        .map(|entry| entry.spans.as_slice())
+                } else {
+                    uncached_spans.as_deref()
+                };
+                if let Some(spans) = spans_slice {
+                    if fast_row {
+                        let mut line = Line::with_capacity(spans.len() + 1, source);
+                        line.push_sized("│ ", MUTED, 2);
+                        let mut offset = 0;
+                        for &(style, len) in spans {
+                            let part = &text[offset..offset + len];
+                            offset += len;
+                            let part = part.strip_suffix('\n').unwrap_or(part);
+                            if !part.is_empty() {
+                                line.push_sized(part, style, part.len());
+                            }
+                        }
+                        self.position = source + length - 1;
+                        self.blank = false;
+                        self.ready.push_back(line);
+                    } else {
+                        let mut offset = 0;
+                        for &(style, len) in spans {
+                            let part = &text[offset..offset + len];
+                            self.runs.push_back(Run::new(
+                                piece(part, offset),
+                                style,
+                                true,
+                                source + offset,
+                                true,
+                            ));
+                            offset += len;
+                        }
+                    }
+                } else {
+                    self.runs
+                        .push_back(Run::new(piece(text, 0), CODE, true, source, true));
+                }
+            }
         }
     }
 
@@ -525,28 +1342,31 @@ impl<'a> Renderer<'a> {
         let table = self.table.as_mut().expect("table present");
         let height = table.cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
         for row in 0..height {
-            let mut line = Line {
-                source: table.source,
-                ..Line::default()
-            };
+            let mut line = Line::with_capacity(table.widths.len() * 3, table.source);
             for (column, &width) in table.widths.iter().enumerate() {
                 if column > 0 {
-                    line.push(" │ ", MUTED);
+                    line.push_sized(" │ ", MUTED, 3);
                 }
-                let cell = table.cells[column].get(row);
-                let padding = width.saturating_sub(cell.map_or(0, |line| line.width));
+                let cell = table.cells[column].get_mut(row).map(std::mem::take);
+                let cell_width = cell.as_ref().map_or(0, |line| line.width);
+                let padding = width.saturating_sub(cell_width);
                 let before = match table.alignments[column] {
                     Alignment::Right => padding,
                     Alignment::Center => padding / 2,
                     _ => 0,
                 };
-                line.push(&" ".repeat(before), Style::default());
-                if let Some(cell) = cell {
-                    for span in &cell.spans {
-                        line.push(&span.text, span.style);
-                    }
+                if before > 0 {
+                    push_spaces(&mut line, before, Style::default());
                 }
-                line.push(&" ".repeat(padding - before), Style::default());
+                if let Some(cell) = cell {
+                    for span in cell.spans {
+                        line.push_owned(span.text, span.style, 0);
+                    }
+                    line.width += cell_width;
+                }
+                if padding > before {
+                    push_spaces(&mut line, padding - before, Style::default());
+                }
             }
             self.ready.push_back(line);
         }
@@ -557,9 +1377,9 @@ impl<'a> Renderer<'a> {
             };
             for (column, &width) in table.widths.iter().enumerate() {
                 if column > 0 {
-                    line.push("─┼─", MUTED);
+                    line.push_sized("─┼─", MUTED, 3);
                 }
-                line.push(&"─".repeat(width), MUTED);
+                push_dashes(&mut line, width, MUTED);
             }
             self.ready.push_back(line);
         }
@@ -580,7 +1400,8 @@ impl<'a> Renderer<'a> {
                         style.foreground = Some(Color::Cyan);
                         style.bold = true;
                     });
-                    self.generated(format!("{} ", "#".repeat(level as usize)), self.style());
+                    let idx = (level as usize).min(HEADING_PREFIXES.len() - 1);
+                    self.generated(CowStr::Borrowed(HEADING_PREFIXES[idx]), self.style());
                 }
                 Tag::BlockQuote(_) => {
                     self.gap();
@@ -596,14 +1417,16 @@ impl<'a> Renderer<'a> {
                 Tag::Item => {
                     self.flush(false);
                     if let Some(list) = self.lists.last_mut() {
-                        let marker = if let Some(number) = list.next.as_mut() {
-                            let text = format!("{number}. ");
-                            *number = number.saturating_add(1);
-                            text
-                        } else {
-                            "• ".to_owned()
-                        };
-                        list.indent = UnicodeWidthStr::width(marker.as_str());
+                        let (marker, indent): (Cow<'static, str>, usize) =
+                            if let Some(number) = list.next.as_mut() {
+                                let text = format!("{number}. ");
+                                *number = number.saturating_add(1);
+                                let len = text.len();
+                                (Cow::Owned(text), len)
+                            } else {
+                                (Cow::Borrowed("• "), 2)
+                            };
+                        list.indent = indent;
                         self.marker = Some(marker);
                     }
                 }
@@ -611,51 +1434,52 @@ impl<'a> Renderer<'a> {
                 Tag::Strong => self.push_style(|style| style.bold = true),
                 Tag::Strikethrough => self.push_style(|style| style.strike = true),
                 Tag::Link { dest_url, .. } => {
-                    self.links.push(safe_text(&dest_url));
+                    self.links.push(safe_link(dest_url));
                     self.push_style(|style| {
                         style.foreground = Some(Color::Blue);
                         style.underline = true;
                     });
                 }
                 Tag::Image { dest_url, .. } => {
-                    self.links.push(safe_text(&dest_url));
+                    self.links.push(safe_link(dest_url));
                     self.push_style(|style| style.dim = true);
-                    self.generated("[image: ".to_owned(), self.style());
+                    self.generated(CowStr::Borrowed("[image: "), self.style());
                 }
                 Tag::CodeBlock(kind) => {
                     self.gap();
                     let language = match kind {
-                        CodeBlockKind::Fenced(info) => {
-                            info.split_whitespace().next().unwrap_or("").to_owned()
+                        CodeBlockKind::Fenced(ref info) => {
+                            info.split_whitespace().next().unwrap_or("")
                         }
-                        CodeBlockKind::Indented => String::new(),
+                        CodeBlockKind::Indented => "",
                     };
-                    self.generated(
-                        format!(
-                            "┌─ {}",
-                            if language.is_empty() {
-                                "code"
-                            } else {
-                                &language
-                            }
-                        ),
-                        MUTED,
-                    );
-                    let highlighter = if self.highlight {
-                        let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
-                        let syntax = syntaxes
-                            .find_syntax_by_token(&language)
-                            .unwrap_or_else(|| syntaxes.find_syntax_plain_text());
-                        Some(HighlightLines::new(syntax, syntax_theme()))
+                    if language.is_empty() {
+                        self.generated(CowStr::Borrowed("┌─ code"), MUTED);
                     } else {
-                        None
+                        self.generated(format!("┌─ {language}"), MUTED);
+                    }
+                    let mode = if self.highlight {
+                        if language.is_empty() {
+                            CodeMode::Plain(PLAIN_CODE)
+                        } else {
+                            let syntaxes = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
+                            match syntaxes.find_syntax_by_token(language) {
+                                Some(syntax) if syntax.name != "Plain Text" => {
+                                    let hl = highlighter();
+                                    CodeMode::Syntax(Box::new(SyntaxHighlighter {
+                                        parse_state: ParseState::new(syntax),
+                                        highlight_state: HighlightState::new(hl, ScopeStack::new()),
+                                    }))
+                                }
+                                _ => CodeMode::Plain(PLAIN_CODE),
+                            }
+                        }
+                    } else {
+                        CodeMode::Plain(CODE)
                     };
                     // The header must be flushed after its queued text is consumed.
-                    self.run("\n".into(), MUTED, true, range.start, false);
-                    self.code = Some(CodeState {
-                        highlighter,
-                        header: true,
-                    });
+                    self.run(CowStr::Borrowed("\n"), MUTED, true, range.start, false);
+                    self.code = Some(CodeState { mode, header: true });
                 }
                 Tag::Table(alignments) => {
                     self.gap();
@@ -703,7 +1527,7 @@ impl<'a> Renderer<'a> {
                         table.cell = self.table_cell.min(table.widths.len() - 1);
                         table.active = true;
                     } else if self.table_cell > 0 {
-                        self.generated(" │ ".to_owned(), MUTED);
+                        self.generated(CowStr::Borrowed(" │ "), MUTED);
                     }
                     self.table_cell += 1;
                 }
@@ -745,7 +1569,7 @@ impl<'a> Renderer<'a> {
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => self.pop_style(),
                 TagEnd::Link | TagEnd::Image => {
                     if tag == TagEnd::Image {
-                        self.generated("]".to_owned(), self.style());
+                        self.generated(CowStr::Borrowed("]"), self.style());
                     }
                     self.pop_style();
                     if let Some(url) = self.links.pop().filter(|url| !url.is_empty()) {
@@ -755,8 +1579,8 @@ impl<'a> Renderer<'a> {
                 TagEnd::CodeBlock => {
                     self.flush(false);
                     self.code = None;
-                    self.generated("└─".to_owned(), MUTED);
-                    self.run("\n".into(), MUTED, true, range.start, false);
+                    self.generated(CowStr::Borrowed("└─"), MUTED);
+                    self.run(CowStr::Borrowed("\n"), MUTED, true, range.start, false);
                 }
                 TagEnd::TableHead => {
                     self.flush(false);
@@ -764,8 +1588,9 @@ impl<'a> Renderer<'a> {
                     if self.table.is_some() {
                         self.table_row(true);
                     } else {
-                        self.generated("─".repeat(self.width.min(60)), MUTED);
-                        self.run("\n".into(), MUTED, true, range.start, false);
+                        let count = self.width.min(60);
+                        self.generated(CowStr::Borrowed(&DASHES[..count * 3]), MUTED);
+                        self.run(CowStr::Borrowed("\n"), MUTED, true, range.start, false);
                     }
                 }
                 TagEnd::TableCell => {
@@ -803,15 +1628,31 @@ impl<'a> Renderer<'a> {
             Event::Html(text) | Event::InlineHtml(text) => {
                 self.run(text, MUTED, true, range.start, true)
             }
-            Event::SoftBreak => self.generated(" ".to_owned(), self.style()),
+            Event::SoftBreak => {
+                if self.runs.is_empty() && self.line.width > self.prefix_width {
+                    let width = self
+                        .table
+                        .as_ref()
+                        .filter(|table| table.active)
+                        .map_or(self.width, |table| table.widths[table.cell]);
+                    if self.line.width < width {
+                        self.line.push_sized(" ", self.style(), 1);
+                    } else {
+                        self.flush(false);
+                    }
+                } else if !self.runs.is_empty() {
+                    self.generated(CowStr::Borrowed(" "), self.style());
+                }
+            }
             Event::HardBreak => self.flush(true),
             Event::Rule => {
                 self.gap();
-                self.generated("─".repeat(self.width.min(60)), MUTED);
-                self.run("\n".into(), MUTED, true, range.start, false);
+                let count = self.width.min(60);
+                self.generated(CowStr::Borrowed(&DASHES[..count * 3]), MUTED);
+                self.run(CowStr::Borrowed("\n"), MUTED, true, range.start, false);
             }
             Event::TaskListMarker(checked) => {
-                self.generated(if checked { "☑ " } else { "☐ " }.to_owned(), ACCENT)
+                self.generated(CowStr::Borrowed(if checked { "☑ " } else { "☐ " }), ACCENT)
             }
             Event::FootnoteReference(label) => self.generated(format!("[{label}]"), ACCENT),
             Event::InlineMath(text) | Event::DisplayMath(text) => {

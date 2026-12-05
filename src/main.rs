@@ -95,8 +95,10 @@ fn run(cli: Cli) -> io::Result<()> {
     let highlight = color && !cli.no_highlight;
     // Override Crossterm's own NO_COLOR handling after resolving --color.
     crossterm::style::force_color_output(color);
-    let terminal_width = crossterm::terminal::size().map_or(80, |(width, _)| width.max(1));
-    let width = cli.width.map_or(terminal_width, NonZeroU16::get);
+    let width = cli.width.map_or_else(
+        || crossterm::terminal::size().map_or(80, |(width, _)| width.max(1)),
+        NonZeroU16::get,
+    );
     let interactive = !cli.no_pager
         && !cli.plain
         && !dumb
@@ -117,7 +119,7 @@ fn run(cli: Cli) -> io::Result<()> {
             },
         )
     } else {
-        let mut out = io::BufWriter::new(io::stdout().lock());
+        let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
         let mut started = heading_offset.is_none();
         for line in Renderer::new(&source, usize::from(width), highlight) {
             started |= heading_offset.is_some_and(|offset| line.source >= offset);

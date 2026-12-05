@@ -528,3 +528,100 @@ fn ansi_transitions_preserve_colors_attributes_and_final_reset() {
     assert_eq!(styled_cells(&output), styled_cells(&reference));
     assert!(output.len() < reference.len());
 }
+
+#[test]
+fn direct_ansi_writer_preserves_all_style_and_highlight_combinations() {
+    crossterm::style::force_color_output(true);
+    let colors = [
+        None,
+        Some(Color::DarkGrey),
+        Some(Color::Cyan),
+        Some(Color::Yellow),
+        Some(Color::Blue),
+        Some(Color::AnsiValue(208)),
+        Some(Color::Rgb {
+            r: 192,
+            g: 197,
+            b: 206,
+        }),
+    ];
+    for foreground in colors {
+        for mask in 0u8..32 {
+            let style = Style {
+                foreground,
+                bold: mask & 1 != 0,
+                italic: mask & 2 != 0,
+                underline: mask & 4 != 0,
+                dim: mask & 8 != 0,
+                strike: mask & 16 != 0,
+            };
+            let mut line = Line::default();
+            line.push("sample text", style);
+            let mut actual = Vec::new();
+            line.write(&mut actual, true, "").unwrap();
+            let expected = style.content(false).apply("sample text").to_string();
+            assert_eq!(
+                styled_cells(&String::from_utf8(actual).unwrap()),
+                styled_cells(&expected),
+                "style={style:?}"
+            );
+            let mut actual_hl = Vec::new();
+            line.write(&mut actual_hl, true, "sample").unwrap();
+            let expected_hl = format!(
+                "{}{}",
+                style.content(true).apply("sample"),
+                style.content(false).apply(" text")
+            );
+            assert_eq!(
+                styled_cells(&String::from_utf8(actual_hl).unwrap()),
+                styled_cells(&expected_hl),
+                "highlighted style={style:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn syntax_highlight_cache_respects_multiline_state_for_identical_lines() {
+    let source = "```rust\n/* start\nlet same = 42;\n*/\nlet same = 42;\n```\n";
+    let lines: Vec<_> = Renderer::new(source, 80, true).collect();
+    let matches: Vec<_> = lines
+        .iter()
+        .filter(|line| line.plain().contains("let same = 42;"))
+        .collect();
+    assert_eq!(matches.len(), 2);
+    let first_let_color = matches[0]
+        .spans
+        .iter()
+        .find(|span| span.text.contains("let"))
+        .unwrap()
+        .style
+        .foreground;
+    let second_let_color = matches[1]
+        .spans
+        .iter()
+        .find(|span| span.text.contains("let"))
+        .unwrap()
+        .style
+        .foreground;
+    assert_ne!(first_let_color, second_let_color);
+}
+
+#[test]
+fn decomposed_kana_and_hangul_jamo_wrap_with_exact_widths() {
+    let source = "か\u{3099}は\u{309A}こんにちは 한글 テスト";
+    for width in 1..=20 {
+        let lines = render(source, width);
+        for line in &lines {
+            assert_eq!(line.width, UnicodeWidthStr::width(line.plain().as_str()));
+            assert!(line.width <= width);
+        }
+        if width >= 4 {
+            let plain = text(&lines);
+            assert!(plain.contains("か\u{3099}"), "width={width} {plain:?}");
+            assert!(plain.contains("は\u{309A}"), "width={width} {plain:?}");
+            assert!(plain.contains("한"), "width={width} {plain:?}");
+            assert!(plain.contains("글"), "width={width} {plain:?}");
+        }
+    }
+}

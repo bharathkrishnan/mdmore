@@ -17,6 +17,24 @@ use mdmore::outline::{Heading, headings};
 use mdmore::style::{safe_text, truncate, unsafe_char};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[inline]
+fn push_row_prefix(out: &mut Vec<u8>, row_1based: usize) {
+    out.extend_from_slice(b"\x1b[");
+    let mut digits = [0u8; 20];
+    let mut n = row_1based;
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        digits[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[pos..]);
+    out.extend_from_slice(b";1H\x1b[0m\x1b[2K");
+}
+
 struct Terminal {
     mouse: bool,
 }
@@ -313,27 +331,24 @@ impl<'a> Pager<'a> {
         let status = &mut next_frame[self.height()];
         status.clear();
         if self.color {
-            queue!(status, SetAttribute(Attribute::Reverse))?;
+            status.extend_from_slice(b"\x1b[7m");
         }
-        write!(
-            status,
-            "{}",
-            truncate(&safe_text(&self.status()), usize::from(self.columns))
-        )?;
+        let status_text = self.status();
+        let clean_status = if status_text.chars().any(unsafe_char) {
+            std::borrow::Cow::Owned(safe_text(&status_text))
+        } else {
+            std::borrow::Cow::Borrowed(status_text.as_str())
+        };
+        status.extend_from_slice(truncate(&clean_status, usize::from(self.columns)).as_bytes());
         if self.color {
-            queue!(status, ResetColor)?;
+            status.extend_from_slice(b"\x1b[0m");
         }
         // Write changed rows together to reduce partial updates.
         self.output.clear();
         let output = &mut self.output;
         for (row, bytes) in next_frame.iter().enumerate() {
             if self.frame.get(row) != Some(bytes) {
-                queue!(
-                    output,
-                    MoveTo(0, row as u16),
-                    ResetColor,
-                    Clear(ClearType::CurrentLine)
-                )?;
+                push_row_prefix(output, row + 1);
                 output.extend_from_slice(bytes);
             }
         }
